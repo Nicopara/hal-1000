@@ -1,0 +1,35 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Live config holds machine-specific paths; copy companion_config.example.json instead
+companion_config.json
+hal_config.json
+
+# Runtime state and generated output (see the design: cache/logs/summaries live beside the app)
+AUDIT_QUEUE.json
+HAL_QUEUE.json
+cache/
+logs/
+summaries/
+captures/
+chats/
+audit_run.log
+.audit.lock
+
+# Standalone build output (tools/build_exe.py)
+dist/
+build/
+*.spec
+build_exe.log
+
+# Local scratch
+*.bak
+*.tmp
+
+# Audit profiles and per-task plans are local state, like the live config
+audit_profiles.json
+plans/
+audits/
+workspaces/

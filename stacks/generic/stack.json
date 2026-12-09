@@ -1,0 +1,15 @@
+{
+  "key": "generic",
+  "label": "Any language (external bench script)",
+  "gate": "generic_script",
+  "preset": "generic",
+  "tools": ["godot", "git", "vibe"],
+  "summary": "One headless bench script per gate, parsed from BENCH_OK_JSON; no build assumptions at all.",
+  "scanner": {
+    "include": ["**/*"],
+    "exclude": ["**/node_modules/**", "**/bin/**", "**/obj/**", "**/.venv/**", "**/dist/**"]
+  },
+  "fields": [
+    {"key": "bench_path", "label": "Bench script", "kind": "text", "placeholder": "outside the repo"}
+  ]
+}

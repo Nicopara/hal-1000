@@ -1,0 +1,8 @@
+[[hooks]]
+name = "protect-verifiers"
+type = "pre_tool"
+match = "re:^(write_file|edit|search_replace|bash|process_start)$"
+command = "python tools/gates/protect_verifiers.py"
+timeout = 10
+strict = true
+description = "Fail-closed guard blocking edits to servers/, core/, tests, and Vibe guardrails."

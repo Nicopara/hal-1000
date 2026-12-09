@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hal-1000"
+version = "1.0.0"
+description = "HAL-1000 - Harness for Adversarial Loops"
+requires-python = ">=3.10"
+dependencies = ["PySide6>=6.6.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+build = ["pyinstaller>=6.0"]
+
+[project.scripts]
+hal-acp-shim = "hal.acp_shim:main"
+
+[tool.setuptools]
+py-modules = ["hal_app"]
+packages = ["hal"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

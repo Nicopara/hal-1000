@@ -1,0 +1,24 @@
+FROM python:3.14-slim
+
+ARG GODOT_VERSION=4.7.2-stable
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl unzip ripgrep ca-certificates libfontconfig1 \
+    && curl -fsSL "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip" -o /tmp/godot.zip \
+    && unzip -q /tmp/godot.zip -d /usr/local/bin \
+    && mv "/usr/local/bin/Godot_v${GODOT_VERSION}_linux.x86_64" /usr/local/bin/godot \
+    && chmod +x /usr/local/bin/godot \
+    && rm -rf /tmp/godot.zip /var/lib/apt/lists/*
+
+RUN useradd -m -u 1000 agent
+USER agent
+WORKDIR /workspace
+
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh \
+    && /home/agent/.local/bin/uv tool install --python 3.14 mistral-vibe \
+    && /home/agent/.local/bin/uv cache clean
+
+ENV PATH="/home/agent/.local/bin:${PATH}" \
+    VIBE_ENABLE_TELEMETRY=false \
+    VIBE_ENABLE_AUTO_UPDATE=false \
+    VIBE_HOME="/vibe-home"

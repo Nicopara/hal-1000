@@ -1,0 +1,18 @@
+{
+  "key": "cargo_bench",
+  "label": "Rust (cargo build --release, bench binary)",
+  "gate": "cargo_bench",
+  "preset": "generic",
+  "tools": ["cargo", "git", "vibe"],
+  "summary": "cargo build --release once, then a bench binary that prints BENCH_OK_JSON per run.",
+  "scanner": {
+    "include": ["**/*.rs", "Cargo.toml", "**/Cargo.toml"],
+    "exclude": ["**/target/**", "**/benches/target/**"]
+  },
+  "fields": [
+    {"key": "cargo_bin", "label": "cargo binary", "kind": "text", "default": "cargo"},
+    {"key": "cargo_bench_bin", "label": "Bench binary", "kind": "text", "placeholder": "target/release/<name>"},
+    {"key": "cargo_manifest", "label": "Manifest", "kind": "text", "default": "Cargo.toml"},
+    {"key": "cargo_timeout", "label": "Per-run timeout (s)", "kind": "int", "default": "180"}
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "key": "python_pytest",
+  "label": "Python (pytest + pyperf median)",
+  "gate": "generic_script",
+  "preset": "generic",
+  "tools": [
+    "git",
+    "vibe"
+  ],
+  "summary": "Run the project's own pytest suite, then a pyperf median through the bench script.",
+  "scanner": {
+    "include": [
+      "**/*.py"
+    ],
+    "exclude": [
+      "**/.venv/**",
+      "**/__pycache__/**",
+      "**/runs/**"
+    ]
+  },
+  "fields": [
+    {
+      "key": "bench_path",
+      "label": "Bench script",
+      "kind": "text",
+      "placeholder": "bench/run.py"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "key": "godot_csharp",
+  "label": "Godot C# (build, 3-seed median tour)",
+  "gate": "godot_csharp",
+  "preset": "godot_csharp",
+  "tools": ["godot", "dotnet", "git", "vibe"],
+  "summary": "dotnet build once, then a rendered tour per seed x repeat; medians of p50/p99 decide the gate.",
+  "scanner": {
+    "include": ["**/*.cs", "**/*.tscn", "**/*.tres", "project.godot"],
+    "exclude": ["**/bin/**", "**/obj/**", "**/.godot/**", "**/.mono/**"]
+  },
+  "fields": [
+    {"key": "godot_bin", "label": "Godot binary", "kind": "text", "default": "godot"},
+    {"key": "csproj", "label": "C# project", "kind": "text", "default": "Game.csproj"},
+    {"key": "seeds", "label": "Seeds", "kind": "text", "default": "1001,2002,3003"},
+    {"key": "allowed_folders", "label": "Allowed folders", "kind": "text", "default": "Packages,Game"}
+  ]
+}
