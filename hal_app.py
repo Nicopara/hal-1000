@@ -1133,14 +1133,20 @@ def accent_state(status: str) -> str:
 
 
 class StepBar(QWidget):
-    """The pipeline as one rail: what is done, where you are, where it broke.
+    """The pipeline as a full-width band: what is done, where you are, where it broke.
 
-    The pill it replaces could only say one word, and the flow needs a position: intent, audit,
-    plan, loop. Clicking a step opens that page, so the rail doubles as the main navigation.
+    It owns the width of the window on purpose. A rail squeezed beside the title could not stay
+    legible, and this is the app's spine: intent, audit, plan, loop, one click each.
     """
 
     step_clicked = Signal(int)
     LABELS = ("Intent", "Audit", "Plan", "Loop")
+    CAPTIONS = (
+        "what to look for",
+        "read-only findings",
+        "3 core, 6 optional",
+        "build, gate, refute",
+    )
     HINTS = (
         "1. Intent: what the audit must answer",
         "2. Audit: read-only findings over the whole repo",
@@ -1153,22 +1159,24 @@ class StepBar(QWidget):
         self.setObjectName("StepBar")
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
-        self.setFixedHeight(26)
-        self.setMinimumWidth(150)
-        # A step is a hint, not a hard constraint: the header must fit a small window.
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setFixedHeight(60)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.current = 0
         self.states = ["active", "pending", "pending", "pending"]
         self._error = ""
         self._hover = -1
         self._motion = True
         self._pulse = 0.0
+        base = tokens_for(DEFAULT_THEME)
         self._theme = {
-            "accent": tokens_for(DEFAULT_THEME)["accent"],
-            "text": tokens_for(DEFAULT_THEME)["text"],
-            "muted": tokens_for(DEFAULT_THEME)["text_dim"],
-            "ok": tokens_for(DEFAULT_THEME)["ok"],
-            "err": tokens_for(DEFAULT_THEME)["err"],
+            "accent": base["accent"],
+            "text": base["text"],
+            "muted": base["text_dim"],
+            "ok": base["ok"],
+            "err": base["err"],
+            "panel": base["panel_alt"],
+            "border": base["border"],
         }
         self._anim = QVariantAnimation(self)
         self._anim.setStartValue(0.0)
@@ -1186,6 +1194,8 @@ class StepBar(QWidget):
             "muted": tokens.get("text_dim") or "#64748b",
             "ok": tokens.get("ok") or "#22c55e",
             "err": tokens.get("err") or "#ef4444",
+            "panel": tokens.get("panel_alt") or tokens.get("panel") or "#101a26",
+            "border": tokens.get("border") or "#243044",
         }
         self.update()
 
@@ -1218,7 +1228,7 @@ class StepBar(QWidget):
         self.states = states
         line = self.HINTS[index]
         if self._error:
-            line += f"\nfailed: {self._error}"
+            line += "\nfailed: " + self._error
         self.setToolTip(line)
         if self._motion and not self._error:
             if self._anim.state() != QAbstractAnimation.Running:
@@ -1227,11 +1237,20 @@ class StepBar(QWidget):
             self._anim.stop()
         self.update()
 
-    # -- input -------------------------------------------------------------
-    def _index_at(self, x: float) -> int:
-        slot = max(1.0, self.width() / len(self.LABELS))
-        return max(0, min(len(self.LABELS) - 1, int(x / slot)))
+    # -- geometry ----------------------------------------------------------
+    def slot_width(self) -> float:
+        """Every step gets the same slice of the band; labels are fitted to it, never clipped."""
+        return max(1.0, (self.width() - 16.0) / len(self.LABELS))
 
+    def _slot_rect(self, index: int) -> QRectF:
+        slot = self.slot_width()
+        return QRectF(8.0 + slot * index, 7.0, slot - 10.0, self.height() - 14.0)
+
+    def _index_at(self, x: float) -> int:
+        slot = self.slot_width()
+        return max(0, min(len(self.LABELS) - 1, int((x - 8.0) / slot)))
+
+    # -- input -------------------------------------------------------------
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.step_clicked.emit(self._index_at(event.position().x()))
@@ -1253,62 +1272,84 @@ class StepBar(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
-        slots = len(self.LABELS)
-        slot = max(1.0, self.width() / slots)
-        cy = self.height() / 2.0
-        dot = 4.0
         colour = {key: QColor(value) for key, value in self._theme.items()}
-        font = QFont(self.font())
-        font.setPointSizeF(max(7.0, font.pointSizeF() - 1.0))
-        font.setBold(True)
-        painter.setFont(font)
-        metrics = painter.fontMetrics()
 
-        for i in range(slots - 1):
-            pen = QPen(colour["ok"] if self.states[i] == "done" else colour["muted"])
-            pen.setWidthF(1.4)
-            painter.setPen(pen)
-            painter.drawLine(
-                QPointF(slot * i + 13.0, cy),
-                QPointF(slot * (i + 1) + 3.0, cy),
-            )
+        painter.setPen(QPen(colour["border"], 1))
+        painter.setBrush(colour["panel"])
+        painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 12, 12)
+
+        cy = self.height() / 2.0
+        label_font = QFont(self.font())
+        label_font.setPointSizeF(max(10.5, label_font.pointSizeF() + 2.0))
+        label_font.setBold(True)
+        caption_font = QFont(self.font())
+        caption_font.setPointSizeF(max(8.0, caption_font.pointSizeF() - 0.5))
+        painter.setFont(label_font)
+        label_metrics = painter.fontMetrics()
+        painter.setFont(caption_font)
+        caption_metrics = painter.fontMetrics()
+        dot = 7.0
+
+        first = self._slot_rect(0)
+        last = self._slot_rect(len(self.LABELS) - 1)
+        painter.setPen(QPen(colour["border"], 3))
+        painter.drawLine(QPointF(first.left() + 18, cy), QPointF(last.right() - 8, cy))
+        if self.current > 0:
+            filled_to = self._slot_rect(self.current)
+            painter.setPen(QPen(QColor(colour["ok"]), 3))
+            painter.drawLine(QPointF(first.left() + 18, cy), QPointF(filled_to.left() + 18, cy))
 
         for i, label in enumerate(self.LABELS):
             state = self.states[i]
-            x = slot * i + 9.0
+            box = self._slot_rect(i)
             if state == "done":
-                fill, ring, ink = colour["ok"], colour["ok"], colour["muted"]
+                dot_fill, ink = colour["ok"], colour["muted"]
             elif state == "error":
-                fill, ring, ink = colour["err"], colour["err"], colour["err"]
+                dot_fill, ink = colour["err"], colour["err"]
             elif state == "active":
-                fill, ring, ink = colour["accent"], colour["accent"], colour["text"]
+                dot_fill, ink = colour["accent"], colour["text"]
             else:
-                fill, ring, ink = QColor(0, 0, 0, 0), colour["muted"], colour["muted"]
-            painter.setPen(QPen(ring, 1.2))
-            painter.setBrush(fill)
+                dot_fill, ink = QColor(0, 0, 0, 0), colour["muted"]
+
+            if state in ("active", "error") or i == self._hover:
+                wash = QColor(dot_fill if state != "pending" else colour["accent"])
+                wash.setAlphaF(0.16 if state == "active" else 0.22 if i == self._hover else 0.12)
+                painter.setPen(QPen(dot_fill if state != "pending" else colour["border"], 1.2))
+                painter.setBrush(wash)
+                painter.drawRoundedRect(box, 9, 9)
+
+            x = box.left() + 16.0
+            painter.setPen(QPen(dot_fill if state != "pending" else colour["muted"], 1.6))
+            painter.setBrush(dot_fill)
             painter.drawEllipse(QPointF(x, cy), dot, dot)
             if state == "active" and self._motion:
-                halo = QColor(ring)
-                halo.setAlphaF(max(0.0, 0.4 * (1.0 - self._pulse)))
+                halo = QColor(colour["accent"])
+                halo.setAlphaF(max(0.0, 0.45 * (1.0 - self._pulse)))
                 painter.setBrush(Qt.NoBrush)
-                painter.setPen(QPen(halo, 1.1))
-                radius = dot + 1.0 + 2.6 * self._pulse
+                painter.setPen(QPen(halo, 1.4))
+                radius = dot + 2.0 + 3.4 * self._pulse
                 painter.drawEllipse(QPointF(x, cy), radius, radius)
-            painter.setPen(ink)
-            painter.setBrush(Qt.NoBrush)
-            painter.drawText(
-                QPointF(x + dot + 5.0, cy + metrics.ascent() / 2.0 - 1.0), label
-            )
-            if i == self._hover or i == self.current:
-                hover_ink = QColor(ring)
-                hover_ink.setAlphaF(0.55 if i == self._hover else 0.3)
-                painter.setPen(QPen(hover_ink, 1.0))
-                painter.drawLine(
-                    QPointF(x, cy + 9.0),
-                    QPointF(x + dot + 5.0 + metrics.horizontalAdvance(label), cy + 9.0),
-                )
-        painter.end()
 
+            room = max(10, int(box.right() - (x + dot + 9.0)))
+            text_left = x + dot + 9.0
+            painter.setFont(label_font)
+            painter.setPen(ink)
+            painter.drawText(
+                QRectF(text_left, box.top(), room, box.height() * 0.62),
+                Qt.AlignBottom | Qt.AlignLeft,
+                label_metrics.elidedText(label, Qt.ElideRight, room),
+            )
+            caption_ink = QColor(colour["muted"] if state != "error" else colour["err"])
+            caption_ink.setAlphaF(0.95 if state == "active" else 0.7)
+            painter.setFont(caption_font)
+            painter.setPen(caption_ink)
+            painter.drawText(
+                QRectF(text_left, box.top() + box.height() * 0.58, room, box.height() * 0.42),
+                Qt.AlignTop | Qt.AlignLeft,
+                caption_metrics.elidedText(self.CAPTIONS[i], Qt.ElideRight, room),
+            )
+            painter.setFont(label_font)
+        painter.end()
 
 
 class PhaseSplitBar(QWidget):
@@ -3635,6 +3676,8 @@ class CompanionApp(QMainWindow):
         accent = getattr(self, "accent_bar", None)
         if accent is not None:
             accent.setFixedHeight(max(2, self._px(2)))
+        if getattr(self, "step_bar", None) is not None:
+            self.step_bar.setFixedHeight(max(46, self._px(60)))
         chat_input = getattr(self, "chat_input", None)
         if chat_input is not None:
             chat_input.setFixedHeight(self._px(62))
@@ -4004,7 +4047,6 @@ class CompanionApp(QMainWindow):
 
         self.step_bar = StepBar()
         self.step_bar.step_clicked.connect(self.on_step_clicked)
-        header.addWidget(self.step_bar)
 
         # Kept alive and updated: every handler still speaks in statuses, the rail narrates stages.
         self.lbl_status = StatusPill("IDLE")
@@ -4084,6 +4126,14 @@ class CompanionApp(QMainWindow):
 
         self.accent_bar = AccentBar()
         main_layout.addWidget(self.accent_bar)
+
+        # The flow band is the top bar's second row: full width, impossible to miss.
+        self.step_host = QWidget()
+        host_layout = QHBoxLayout(self.step_host)
+        host_layout.setContentsMargins(10, 6, 10, 0)
+        host_layout.setSpacing(0)
+        host_layout.addWidget(self.step_bar)
+        main_layout.addWidget(self.step_host)
 
         body = QWidget()
         body_layout = QVBoxLayout(body)

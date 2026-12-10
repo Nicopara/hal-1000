@@ -6,6 +6,7 @@ import json
 import time
 
 import hal_app as ec
+from PySide6.QtTest import QTest
 from hal.pipeline import new_run, write_findings, write_intent, write_plan
 
 PLAN_REPLY = """# Plan
@@ -43,6 +44,7 @@ def test_stepper_replaces_the_status_pill_and_orders_the_flow(qapp):
         assert names[:4] == ["Intent", "Audit", "Plan", "Loop & Telemetry"]
         assert win._flow_pages == {"intent": 0, "audit": 1, "plan": 2, "loop": 3}
         assert win.step_bar.LABELS == ("Intent", "Audit", "Plan", "Loop")
+        assert win.step_bar.CAPTIONS[0] == "what to look for"
     finally:
         win.deleteLater()
 
@@ -246,5 +248,39 @@ def test_tab_motion_is_skipped_at_whimsy_off(qapp):
         qapp.processEvents()
         assert win.tabs.widget(2).graphicsEffect() is None
         assert win._tab_ghosts == []
+    finally:
+        win.deleteLater()
+
+
+def test_the_flow_band_takes_the_whole_top_bar(qapp):
+    win = _win(qapp)
+    try:
+        win.resize(1180, 760)
+        win.show()
+        qapp.processEvents()
+        bar = win.step_bar
+        assert bar.width() >= win.width() - 40
+        assert bar.height() >= 46
+        assert bar.parent() is win.step_host
+        # four equal slices, each wide enough for its label at any sane size
+        rects = [bar._slot_rect(i) for i in range(4)]
+        assert rects[0].left() >= 0 and rects[-1].right() <= bar.width()
+        assert all(a.right() < b.left() for a, b in zip(rects, rects[1:]))
+        win.resize(700, 700)
+        qapp.processEvents()
+        assert bar.slot_width() > 120
+    finally:
+        win.deleteLater()
+
+
+def test_clicking_the_band_opens_the_step(qapp):
+    win = _win(qapp)
+    try:
+        win.resize(1180, 760)
+        win.show()
+        qapp.processEvents()
+        bar = win.step_bar
+        QTest.mouseClick(bar, ec.Qt.LeftButton, pos=bar._slot_rect(2).center().toPoint())
+        assert win.tabs.currentWidget() is win.page_plan
     finally:
         win.deleteLater()
