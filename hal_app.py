@@ -182,6 +182,9 @@ from hal.stacks import (  # noqa: E402
 )
 from hal.pipeline import (  # noqa: E402
     PipelineState,
+    RunPaths,
+    read_intent,
+    runs_dir,
     build_plan_prompt,
     changed_files,
     is_enabled,
@@ -243,6 +246,7 @@ from hal.theme import (  # noqa: E402
     overlay_style,
     rain_mode,
     theme_names,
+    resolve,
     tokens_for,
 )
 
@@ -3224,6 +3228,102 @@ class PlanWorker(QThread):
                     pass
 
 
+class IntentComposer(QPlainTextEdit):
+    """A chat-style composer: Enter sends, Shift+Enter breaks the line, nothing else surprises you."""
+
+    submitted = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("IntentBox")
+        self.setPlaceholderText(
+            "Describe what the audit should find. Enter sends, Shift+Enter starts a new line."
+        )
+        self.setTabChangesFocus(True)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not (
+            event.modifiers() & Qt.ShiftModifier
+        ):
+            event.accept()
+            self.submitted.emit()
+            return
+        super().keyPressEvent(event)
+
+
+class ScopePicker(QDialog):
+    """Tick the folders this run may read. Nothing outside the repo, nothing hidden, no free text."""
+
+    def __init__(self, repo: Path, selected: list[str], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Audit scope")
+        self.repo = Path(repo)
+        self._checks: dict[str, QCheckBox] = {}
+        layout = QVBoxLayout(self)
+        layout.setSpacing(6)
+        head = QLabel("The auditor reads only these folders. Nothing else in the repo is sent.")
+        head.setWordWrap(True)
+        layout.addWidget(head)
+        self.list_host = QWidget()
+        self.list_layout = QVBoxLayout(self.list_host)
+        self.list_layout.setContentsMargins(0, 0, 0, 0)
+        self.list_layout.setSpacing(2)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.list_host)
+        layout.addWidget(scroll, 1)
+        self.empty = QLabel("")
+        self.empty.setStyleSheet("color:#64748b; font-size:10px;")
+        layout.addWidget(self.empty)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self._load(selected)
+        self.resize(420, 480)
+
+    def _folders(self) -> list[str]:
+        found: list[str] = []
+        try:
+            for child in sorted(self.repo.iterdir()):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                if child.name in {"node_modules", "__pycache__", "bin", "obj", "target", "runs"}:
+                    continue
+                found.append(child.name)
+                for grand in sorted(child.iterdir()):
+                    if grand.is_dir() and not grand.name.startswith(".") and grand.name not in {
+                        "node_modules",
+                        "__pycache__",
+                        "bin",
+                        "obj",
+                        "target",
+                    }:
+                        found.append(f"{child.name}/{grand.name}")
+        except OSError:
+            pass
+        return found[:200]
+
+    def _load(self, selected: list[str]) -> None:
+        wanted = {item.strip().strip("/") for item in selected if item.strip()}
+        folders = self._folders()
+        if not self.repo.is_dir():
+            self.empty.setText(f"Repo folder not found: {self.repo}")
+        elif not folders:
+            self.empty.setText("This repo has no subfolders: the audit will read the repo root.")
+        for name in folders:
+            box = QCheckBox(name)
+            box.setChecked(name in wanted)
+            self._checks[name] = box
+            self.list_layout.addWidget(box)
+        self.list_layout.addStretch()
+
+    def chosen(self) -> list[str]:
+        """Ticked folders, with children folded into a ticked parent: the auditor walks each one anyway."""
+        picked = [name for name, box in self._checks.items() if box.isChecked()]
+        return [name for name in picked if not any(name.startswith(other + "/") for other in picked)]
+
+
 class CompanionApp(QMainWindow):
     def __init__(self, workspace: Workspace | None = None, startup_profile: str = "", handoff_path: str = ""):
         super().__init__()
@@ -3537,7 +3637,7 @@ class CompanionApp(QMainWindow):
             console.set_active(enabled and mode == "console")
 
     def apply_theme(self, name: str, persist: bool = True) -> None:
-        self.theme_name = (name or DEFAULT_THEME).strip().lower()
+        self.theme_name = resolve(name)
         tokens = tokens_for(self.theme_name)
         app = QApplication.instance()
         if app is not None:
@@ -3556,6 +3656,12 @@ class CompanionApp(QMainWindow):
             if widget is not None:
                 widget.apply_theme(tokens)
         self._apply_rain()
+        self._sync_theme_button()
+        combo = getattr(self, "cmb_theme", None)
+        if combo is not None and combo.currentText() != self.theme_name:
+            combo.blockSignals(True)
+            combo.setCurrentText(self.theme_name)
+            combo.blockSignals(False)
         if persist:
             self.cfg["theme"] = self.theme_name
             self.save_config()
@@ -3881,6 +3987,7 @@ class CompanionApp(QMainWindow):
             "dither_open_close": True,
             "draft_specs_after_review": True,
             "intent": "",
+            "intent_scope": "",
             "max_rounds": 5,
             "ui_mode": "simple",
             "delta_between_tranches": True,
@@ -3915,7 +4022,7 @@ class CompanionApp(QMainWindow):
             "power_dry_run": False,
             "sleep_armed": False,
             "sleep_countdown": 60,
-            "theme": "aero",
+            "theme": DEFAULT_THEME,
             "rain_enabled": True,
             "provider_chat": "acp",
             "agent_command_chat": "",
@@ -4095,6 +4202,19 @@ class CompanionApp(QMainWindow):
         header.addWidget(self.lbl_banner_more)
 
         header.addStretch()
+
+        # One click from any surface to any other: the theme switcher lives in the top bar.
+        self.btn_theme = WhimsyButton(self._theme_label(self.theme_name))
+        self.btn_theme.setToolTip("Theme: switch the whole surface")
+        self._theme_menu = QMenu(self)
+        for key in theme_names():
+            action = self._theme_menu.addAction(self._theme_label(key))
+            action.setCheckable(True)
+            action.setChecked(key == self.theme_name)
+            action.triggered.connect(lambda _checked=False, name=key: self.apply_theme(name))
+        self.btn_theme.setMenu(self._theme_menu)
+        header.addWidget(self.btn_theme)
+        header.addSpacing(6)
 
         # Simple hides the developer surfaces; Expert is the same app with the workbenches back.
         self.btn_mode_simple = WhimsyButton("Simple")
@@ -4692,14 +4812,48 @@ class CompanionApp(QMainWindow):
         head = QLabel("1. INTENT - what the audit should look for")
         head.setStyleSheet("color:#94a3b8; font-weight:700; font-size:11px;")
         i_layout.addWidget(head)
-        self.ed_intent = QPlainTextEdit()
-        self.ed_intent.setObjectName("IntentBox")
-        self.ed_intent.setPlaceholderText(
-            "e.g. find frame-time spikes and allocation churn in the chunk streamer"
-        )
+
+        scope_row = QHBoxLayout()
+        scope_row.setSpacing(6)
+        scope_row.addWidget(QLabel("Scope"))
+        self.scope_chips = QHBoxLayout()
+        self.scope_chips.setSpacing(4)
+        scope_host = QWidget()
+        scope_host.setLayout(self.scope_chips)
+        scope_row.addWidget(scope_host, 1)
+        self.btn_scope = WhimsyButton("Change scope")
+        self.btn_scope.setToolTip("Tick the folders this run may read. Nothing else leaves the repo.")
+        self.btn_scope.clicked.connect(self.on_choose_scope)
+        scope_row.addWidget(self.btn_scope)
+        i_layout.addLayout(scope_row)
+
+        body_row = QHBoxLayout()
+        body_row.setSpacing(8)
+        self.intent_history = QListWidget()
+        self.intent_history.setObjectName("IntentHistory")
+        self.intent_history.setMaximumWidth(340)
+        self.intent_history.setToolTip("Every intent HAL has sent, and what came back")
+        self.intent_history.itemClicked.connect(self.on_history_run)
+        history_host = QWidget()
+        history_layout = QVBoxLayout(history_host)
+        history_layout.setContentsMargins(0, 0, 0, 0)
+        history_layout.setSpacing(4)
+        history_head = QLabel("HISTORY - what was sent, and what came back")
+        history_head.setStyleSheet("color:#64748b; font-weight:700; font-size:10px;")
+        history_layout.addWidget(history_head)
+        history_layout.addWidget(self.intent_history, 1)
+        body_row.addWidget(history_host, 1)
+
+        composer_host = QWidget()
+        composer_layout = QVBoxLayout(composer_host)
+        composer_layout.setContentsMargins(0, 0, 0, 0)
+        composer_layout.setSpacing(6)
+        self.ed_intent = IntentComposer()
         self.ed_intent.setPlainText(str(self.cfg.get("intent", "") or ""))
-        i_layout.addWidget(self.ed_intent, 1)
+        self.ed_intent.submitted.connect(self.on_send_intent)
+        composer_layout.addWidget(self.ed_intent, 1)
         intent_row = QHBoxLayout()
+        intent_row.setSpacing(6)
         intent_row.addWidget(QLabel("Rounds per tranche"))
         self.spn_rounds = QSpinBox()
         self.spn_rounds.setRange(1, 10)
@@ -4707,19 +4861,24 @@ class CompanionApp(QMainWindow):
         self.spn_rounds.setToolTip("Builder -> gate -> refuter rounds per tranche")
         intent_row.addWidget(self.spn_rounds)
         intent_row.addStretch()
-        self.btn_audit = WhimsyButton("Start the audit")
+        self.lbl_intent_hint = QLabel("Enter sends - Shift+Enter for a new line")
+        self.lbl_intent_hint.setStyleSheet("color:#64748b; font-size:10px;")
+        intent_row.addWidget(self.lbl_intent_hint)
+        self.btn_audit = WhimsyButton("Send  ↵")
         self.btn_audit.setObjectName("PrimaryBtn")
-        self.btn_audit.setToolTip("Read-only auditor over the whole repo: writes AUDIT_FINDINGS.md")
-        self.btn_audit.clicked.connect(lambda: self.start_worker("audit"))
+        self.btn_audit.setToolTip("Save the intent and start the read-only audit over this scope")
+        self.btn_audit.clicked.connect(self.on_send_intent)
         intent_row.addWidget(self.btn_audit)
-        i_layout.addLayout(intent_row)
+        composer_layout.addLayout(intent_row)
         footprint = QLabel(
             "HAL writes runs/<stamp>/INTENT.md, then the auditor's reply becomes AUDIT_FINDINGS.md "
-            "plus findings.json."
+            "plus findings.json. The auditor reads only the folders in Scope."
         )
         footprint.setWordWrap(True)
         footprint.setStyleSheet("color:#64748b; font-size:10px;")
-        i_layout.addWidget(footprint)
+        composer_layout.addWidget(footprint)
+        body_row.addWidget(composer_host, 2)
+        i_layout.addLayout(body_row, 1)
 
         audit_page = QWidget()
         self.page_audit = audit_page
@@ -4789,6 +4948,8 @@ class CompanionApp(QMainWindow):
         }
         self.step_bar.set_motion(self._motion_enabled())
         self.refresh_plan_page()
+        self.refresh_intent_history()
+        self._refresh_scope_chips()
         self.set_ui_mode(str(self.cfg.get("ui_mode", "simple") or "simple"), persist=False)
         self._sync_step_bar()
 
@@ -4825,6 +4986,25 @@ class CompanionApp(QMainWindow):
             self.tabs.setCurrentIndex(0)
         if persist:
             self.save_config()
+
+    THEME_LABELS = {
+        "aero": "Aero",
+        "matrix": "Matrix",
+        "adastra": "Ad Astra · galaxy",
+        "hybrid": "Hybrid",
+    }
+
+    def _theme_label(self, key: str) -> str:
+        return self.THEME_LABELS.get(str(key or ""), str(key or "theme"))
+
+    def _sync_theme_button(self) -> None:
+        button = getattr(self, "btn_theme", None)
+        if button is not None:
+            button.setText(self._theme_label(self.theme_name))
+        menu = getattr(self, "_theme_menu", None)
+        if menu is not None:
+            for action in menu.actions():
+                action.setChecked(action.text() == self._theme_label(self.theme_name))
 
     def _style_mode_chips(self) -> None:
         tokens = tokens_for(self.theme_name)
@@ -6502,7 +6682,12 @@ class CompanionApp(QMainWindow):
             lvl = "ok" if exists else "warn"
             self.append_log(lvl, f"Doctor: allowed folder '{folder}' {'OK' if exists else 'MISSING'}")
 
-    def start_worker(self, mode: str, tasks_override: list | None = None):
+    def start_worker(
+        self,
+        mode: str,
+        tasks_override: list | None = None,
+        folders_override: str | None = None,
+    ):
         self.save_config()
         self.save_queue()
         if mode == "audit":
@@ -6533,9 +6718,14 @@ class CompanionApp(QMainWindow):
             "system_builder": self.spec_sys_builder.text(),
         }
         self._worker_tasks = list(tasks_override) if tasks_override is not None else None
+        # A run may audit a narrower scope than the saved settings; the engine gets a copy, never
+        # the dict save_config() writes back.
+        run_cfg = dict(self.cfg)
+        if folders_override is not None:
+            run_cfg["allowed_folders"] = folders_override
         self.worker = PipelineWorker(
             mode,
-            self.cfg,
+            run_cfg,
             run_tasks,
             md_specs,
             chat_busy=self._chat_state_busy,
@@ -6550,6 +6740,100 @@ class CompanionApp(QMainWindow):
         self.worker.frame_sample.connect(self.sparkline.add_point)
         self.worker.finished.connect(self.on_worker_finished)
         self.worker.start()
+
+    # -- intent composer ---------------------------------------------------
+    def _scope_list(self) -> list[str]:
+        raw = str(self.cfg.get("intent_scope", "") or "")
+        return [part.strip().strip("/") for part in raw.split(",") if part.strip()]
+
+    def _refresh_scope_chips(self) -> None:
+        layout = getattr(self, "scope_chips", None)
+        if layout is None:
+            return
+        while layout.count():
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        scope = self._scope_list()
+        if not scope:
+            label = QLabel("whole repo")
+            label.setStyleSheet("color:#64748b; font-size:10px;")
+            layout.addWidget(label)
+        tokens = tokens_for(self.theme_name)
+        for name in scope:
+            chip = QLabel(name)
+            chip.setStyleSheet(
+                f"color:{tokens['text']}; border:1px solid {tokens['border']};"
+                " border-radius:7px; padding:1px 6px; font-size:10px;"
+            )
+            layout.addWidget(chip)
+        layout.addStretch()
+
+    def on_choose_scope(self) -> None:
+        repo = Path(str(self.cfg.get("repo_path", "") or "."))
+        dialog = ScopePicker(repo, self._scope_list(), self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        chosen = dialog.chosen()
+        self.cfg["intent_scope"] = ",".join(chosen)
+        self._refresh_scope_chips()
+        self.save_config()
+        self._show_banner("Scope: " + (", ".join(chosen) if chosen else "whole repo"))
+
+    def on_send_intent(self) -> None:
+        """One action: save the intent, start the audit on the chosen scope, move to Audit."""
+        text = self.ed_intent.toPlainText().strip()
+        if not text:
+            self._show_banner("Write the intent first: one line is enough.", severity="warn")
+            return
+        worker = getattr(self, "worker", None)
+        if worker is not None and worker.isRunning():
+            self._show_banner("A run is already going: stop it before sending a new intent.", severity="warn")
+            return
+        self.cfg["intent"] = text
+        self.save_config()
+        self.append_log("sys", f"intent: {text.splitlines()[0][:80]}")
+        self.on_step_clicked(1)
+        scope = ",".join(self._scope_list())
+        self.start_worker("audit", folders_override=scope or None)
+        self.refresh_intent_history()
+
+    def refresh_intent_history(self) -> None:
+        box = getattr(self, "intent_history", None)
+        if box is None:
+            return
+        box.blockSignals(True)
+        box.clear()
+        folder = runs_dir(self.ws.root)
+        paths = sorted((p for p in folder.iterdir() if p.is_dir()), reverse=True)[:40] if folder.is_dir() else []
+        for path in paths:
+            run = RunPaths(path)
+            first = (read_intent(run).splitlines() or ["(no intent recorded)"])[0]
+            bits = []
+            if run.findings_json.is_file():
+                bits.append(f"{len(read_findings(run))} findings")
+            else:
+                bits.append("no findings yet")
+            if run.plan_md.is_file():
+                bits.append("plan")
+            dot = " · "
+            head = f"{path.name}  ·  " + dot.join(bits)
+            item = QListWidgetItem(head + chr(10) + first[:64])
+            item.setData(Qt.UserRole, str(path))
+            box.addItem(item)
+        box.blockSignals(False)
+
+    def on_history_run(self, item) -> None:
+        path = str(item.data(Qt.UserRole) or "")
+        if not path:
+            return
+        run = RunPaths(Path(path))
+        self._audit_run = run
+        self.ed_intent.setPlainText(read_intent(run))
+        self.refresh_plan_page()
+        self._sync_step_bar()
+        self._show_banner(f"Loaded {run.stamp}: its findings and plan are on the next two pages.")
 
     def on_draft_plan(self) -> None:
         if self.plan_worker is not None:
@@ -7791,6 +8075,11 @@ class CompanionApp(QMainWindow):
         self.pipeline.reset()
         self._sync_step_bar()
         self.refresh_plan_page()
+        self.refresh_intent_history()
+        if mode == "audit":
+            run = latest_run(self.ws.root)
+            if run is not None and run.findings_json.is_file() and not run.plan_md.is_file():
+                self.on_step_clicked(2)
         if mode == "grind":
             self._delta_after_grind()
 

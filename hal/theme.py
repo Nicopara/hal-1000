@@ -11,6 +11,16 @@ import re
 
 DEFAULT_THEME = "adastra"
 
+# What people call the star field: the key is `adastra`, but "galaxy" is what it looks like.
+ALIASES = {"galaxy": "adastra", "stars": "adastra", "ad_astra": "adastra"}
+
+
+def resolve(name: str) -> str:
+    """Map an alias onto a real theme key; unknown names fall back to the default."""
+    key = (name or "").strip().lower().replace(" ", "_")
+    key = ALIASES.get(key, key)
+    return key if key in THEMES else DEFAULT_THEME
+
 TOKEN_KEYS = (
     "bg",
     "bg_alt",
@@ -236,7 +246,7 @@ QScrollBar::handle:vertical {{
 
 
 def tokens_for(name: str) -> dict[str, str]:
-    return dict(THEMES.get((name or "").strip().lower(), THEMES[DEFAULT_THEME]))
+    return dict(THEMES[resolve(name)])
 
 
 def theme_names() -> list[str]:
@@ -244,12 +254,12 @@ def theme_names() -> list[str]:
 
 
 def rain_mode(name: str) -> str:
-    return RAIN_MODE.get((name or "").strip().lower(), "none")
+    return RAIN_MODE.get(resolve(name), "none")
 
 
 def overlay_style(name: str) -> str:
     """What the idle overlay should paint for this theme."""
-    return OVERLAY_STYLE.get((name or "").strip().lower(), "glyphs")
+    return OVERLAY_STYLE.get(resolve(name), "glyphs")
 
 
 _PX = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)px")

@@ -38,7 +38,7 @@ def test_themes_are_visually_distinct():
 
 def test_unknown_theme_falls_back_to_default():
     assert tokens_for("nonsense") == tokens_for(DEFAULT_THEME)
-    assert rain_mode("nonsense") == "none"
+    assert rain_mode("nonsense") == rain_mode(DEFAULT_THEME)
 
 
 def test_overlay_modes_per_theme():
@@ -50,7 +50,8 @@ def test_overlay_modes_per_theme():
     assert overlay_style("aero") == "bubbles"
     assert overlay_style("matrix") == "glyphs"
     assert overlay_style("hybrid") == "glyphs"
-    assert overlay_style("nonsense") == "glyphs"
+    # an unknown name is not a theme: it resolves to the default (Ad Astra), overlay and all
+    assert overlay_style("nonsense") == overlay_style(DEFAULT_THEME)
 
 
 def test_hybrid_keeps_aero_chrome_but_green_rain():
