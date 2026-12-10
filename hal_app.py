@@ -1159,7 +1159,7 @@ class StepBar(QWidget):
         self.setObjectName("StepBar")
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
-        self.setFixedHeight(60)
+        self.setFixedHeight(54)
         self.setMinimumWidth(0)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.current = 0
@@ -1177,6 +1177,7 @@ class StepBar(QWidget):
             "err": base["err"],
             "panel": base["panel_alt"],
             "border": base["border"],
+            "surface": base["bg"],
         }
         self._anim = QVariantAnimation(self)
         self._anim.setStartValue(0.0)
@@ -1196,6 +1197,7 @@ class StepBar(QWidget):
             "err": tokens.get("err") or "#ef4444",
             "panel": tokens.get("panel_alt") or tokens.get("panel") or "#101a26",
             "border": tokens.get("border") or "#243044",
+            "surface": tokens.get("bg") or "#08131f",
         }
         self.update()
 
@@ -1270,17 +1272,21 @@ class StepBar(QWidget):
 
     # -- paint -------------------------------------------------------------
     def paintEvent(self, event):
+        """Inline stepper: dot, label and (when there is room) a caption, one pill for the active step."""
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         colour = {key: QColor(value) for key, value in self._theme.items()}
 
+        # the same surface as the chrome above, closed by one hairline: one bar, two tiers
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(self._theme["surface"]))
+        painter.drawRect(self.rect())
         painter.setPen(QPen(colour["border"], 1))
-        painter.setBrush(colour["panel"])
-        painter.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 12, 12)
+        painter.drawLine(QPointF(0, 0.5), QPointF(self.width(), 0.5))
 
         cy = self.height() / 2.0
         label_font = QFont(self.font())
-        label_font.setPointSizeF(max(10.5, label_font.pointSizeF() + 2.0))
+        label_font.setPointSizeF(max(10.0, label_font.pointSizeF() + 1.5))
         label_font.setBold(True)
         caption_font = QFont(self.font())
         caption_font.setPointSizeF(max(8.0, caption_font.pointSizeF() - 0.5))
@@ -1288,16 +1294,17 @@ class StepBar(QWidget):
         label_metrics = painter.fontMetrics()
         painter.setFont(caption_font)
         caption_metrics = painter.fontMetrics()
-        dot = 7.0
+        dot = 6.0
+        tall = self.height() >= 58
 
         first = self._slot_rect(0)
         last = self._slot_rect(len(self.LABELS) - 1)
-        painter.setPen(QPen(colour["border"], 3))
-        painter.drawLine(QPointF(first.left() + 18, cy), QPointF(last.right() - 8, cy))
+        painter.setPen(QPen(colour["border"], 2))
+        painter.drawLine(QPointF(first.left() + 12, cy), QPointF(last.right() - 4, cy))
         if self.current > 0:
             filled_to = self._slot_rect(self.current)
-            painter.setPen(QPen(QColor(colour["ok"]), 3))
-            painter.drawLine(QPointF(first.left() + 18, cy), QPointF(filled_to.left() + 18, cy))
+            painter.setPen(QPen(QColor(colour["ok"]), 2))
+            painter.drawLine(QPointF(first.left() + 12, cy), QPointF(filled_to.left() + 12, cy))
 
         for i, label in enumerate(self.LABELS):
             state = self.states[i]
@@ -1313,12 +1320,22 @@ class StepBar(QWidget):
 
             if state in ("active", "error") or i == self._hover:
                 wash = QColor(dot_fill if state != "pending" else colour["accent"])
-                wash.setAlphaF(0.16 if state == "active" else 0.22 if i == self._hover else 0.12)
+                wash.setAlphaF(0.18 if state == "active" else 0.22 if i == self._hover else 0.12)
                 painter.setPen(QPen(dot_fill if state != "pending" else colour["border"], 1.2))
                 painter.setBrush(wash)
                 painter.drawRoundedRect(box, 9, 9)
+            elif i:
+                rule = QColor(colour["border"])
+                rule.setAlphaF(0.55)
+                painter.setPen(QPen(rule, 1))
+                painter.setBrush(Qt.NoBrush)
+                inset = box.height() * 0.22
+                painter.drawLine(
+                    QPointF(box.left() - 4, box.top() + inset),
+                    QPointF(box.left() - 4, box.bottom() - inset),
+                )
 
-            x = box.left() + 16.0
+            x = box.left() + 14.0
             painter.setPen(QPen(dot_fill if state != "pending" else colour["muted"], 1.6))
             painter.setBrush(dot_fill)
             painter.drawEllipse(QPointF(x, cy), dot, dot)
@@ -1330,25 +1347,33 @@ class StepBar(QWidget):
                 radius = dot + 2.0 + 3.4 * self._pulse
                 painter.drawEllipse(QPointF(x, cy), radius, radius)
 
-            room = max(10, int(box.right() - (x + dot + 9.0)))
             text_left = x + dot + 9.0
+            room = max(10, int(box.right() - text_left))
+            caption = self.CAPTIONS[i]
+            with_caption = tall and room >= 140
             painter.setFont(label_font)
             painter.setPen(ink)
-            painter.drawText(
-                QRectF(text_left, box.top(), room, box.height() * 0.62),
-                Qt.AlignBottom | Qt.AlignLeft,
-                label_metrics.elidedText(label, Qt.ElideRight, room),
-            )
-            caption_ink = QColor(colour["muted"] if state != "error" else colour["err"])
-            caption_ink.setAlphaF(0.95 if state == "active" else 0.7)
-            painter.setFont(caption_font)
-            painter.setPen(caption_ink)
-            painter.drawText(
-                QRectF(text_left, box.top() + box.height() * 0.58, room, box.height() * 0.42),
-                Qt.AlignTop | Qt.AlignLeft,
-                caption_metrics.elidedText(self.CAPTIONS[i], Qt.ElideRight, room),
-            )
-            painter.setFont(label_font)
+            if with_caption:
+                painter.drawText(
+                    QRectF(text_left, box.top(), room, box.height() * 0.6),
+                    Qt.AlignBottom | Qt.AlignLeft,
+                    label_metrics.elidedText(label, Qt.ElideRight, room),
+                )
+                caption_ink = QColor(colour["err"] if state == "error" else colour["muted"])
+                caption_ink.setAlphaF(0.9 if state == "active" else 0.65)
+                painter.setFont(caption_font)
+                painter.setPen(caption_ink)
+                painter.drawText(
+                    QRectF(text_left, box.top() + box.height() * 0.56, room, box.height() * 0.44),
+                    Qt.AlignTop | Qt.AlignLeft,
+                    caption_metrics.elidedText(caption, Qt.ElideRight, room),
+                )
+            else:
+                painter.drawText(
+                    QRectF(text_left, box.top(), room, box.height()),
+                    Qt.AlignVCenter | Qt.AlignLeft,
+                    label_metrics.elidedText(label, Qt.ElideRight, room),
+                )
         painter.end()
 
 
@@ -3677,7 +3702,7 @@ class CompanionApp(QMainWindow):
         if accent is not None:
             accent.setFixedHeight(max(2, self._px(2)))
         if getattr(self, "step_bar", None) is not None:
-            self.step_bar.setFixedHeight(max(46, self._px(60)))
+            self.step_bar.setFixedHeight(max(44, int(round(54 * getattr(self, "ui_zoom", 1.0)))))
         chat_input = getattr(self, "chat_input", None)
         if chat_input is not None:
             chat_input.setFixedHeight(self._px(62))
@@ -4045,9 +4070,6 @@ class CompanionApp(QMainWindow):
         self.lbl_live.setToolTip("Agents running right now: engine spans plus chat critics")
         header.addWidget(self.lbl_live)
 
-        self.step_bar = StepBar()
-        self.step_bar.step_clicked.connect(self.on_step_clicked)
-
         # Kept alive and updated: every handler still speaks in statuses, the rail narrates stages.
         self.lbl_status = StatusPill("IDLE")
         self.lbl_status.setObjectName("StatusPill")
@@ -4071,6 +4093,7 @@ class CompanionApp(QMainWindow):
         )
         self.lbl_banner_more.clicked.connect(self._open_console_from_banner)
         header.addWidget(self.lbl_banner_more)
+
         header.addStretch()
 
         # Simple hides the developer surfaces; Expert is the same app with the workbenches back.
@@ -4124,16 +4147,14 @@ class CompanionApp(QMainWindow):
 
         main_layout.addWidget(self.chrome)
 
+        # The flow is the second tier of the same bar: same surface, no gap, no box of its own.
+        self.step_bar = StepBar()
+        self.step_bar.step_clicked.connect(self.on_step_clicked)
+        main_layout.addWidget(self.step_bar)
+
         self.accent_bar = AccentBar()
         main_layout.addWidget(self.accent_bar)
 
-        # The flow band is the top bar's second row: full width, impossible to miss.
-        self.step_host = QWidget()
-        host_layout = QHBoxLayout(self.step_host)
-        host_layout.setContentsMargins(10, 6, 10, 0)
-        host_layout.setSpacing(0)
-        host_layout.addWidget(self.step_bar)
-        main_layout.addWidget(self.step_host)
 
         body = QWidget()
         body_layout = QVBoxLayout(body)
@@ -4771,6 +4792,7 @@ class CompanionApp(QMainWindow):
         self.set_ui_mode(str(self.cfg.get("ui_mode", "simple") or "simple"), persist=False)
         self._sync_step_bar()
 
+    FLOW_TABS = ("Intent", "Audit", "Plan", "Loop & Telemetry")
     EXPERT_TABS = ("Prompts (.md Specs)", "Setup & Gate", "Audits", "Throughput")
 
     def set_ui_mode(self, mode: str, persist: bool = True) -> None:
@@ -4780,8 +4802,14 @@ class CompanionApp(QMainWindow):
         self.cfg["ui_mode"] = mode
         expert = mode == "expert"
         for index in range(self.tabs.count()):
-            if self.tabs.tabText(index) in self.EXPERT_TABS:
+            name = self.tabs.tabText(index)
+            # The flow pages are reached from the top bar and nowhere else: one way, always.
+            if name in self.FLOW_TABS:
+                self.tabs.setTabVisible(index, False)
+            elif name in self.EXPERT_TABS:
                 self.tabs.setTabVisible(index, expert)
+        visible = any(self.tabs.isTabVisible(i) for i in range(self.tabs.count()))
+        self.tabs.tabBar().setVisible(visible)
         for index in range(self.right_tabs.count()):
             keep = expert or self.right_tabs.tabText(index) == "Chat"
             self.right_tabs.setTabVisible(index, keep)
@@ -4820,8 +4848,13 @@ class CompanionApp(QMainWindow):
             2: getattr(self, "page_plan", None),
             3: getattr(self, "mission_tab", None),
         }.get(int(index))
-        if page is not None:
-            self.tabs.setCurrentWidget(page)
+        if page is None or page is self.tabs.currentWidget():
+            return
+        # The tab bar no longer exists for these pages, so the bar does the grab the bar always did.
+        current = self.tabs.currentWidget()
+        if current is not None:
+            self._capture_tab_ghost(self.tabs.indexOf(current))
+        self.tabs.setCurrentWidget(page)
 
     def _enter_stage(self, stage: str) -> None:
         """The buttons are the authority; the state machine narrates and says why a jump is odd."""

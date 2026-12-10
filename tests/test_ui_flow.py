@@ -53,15 +53,19 @@ def test_simple_hides_the_workbenches_and_expert_brings_them_back(qapp):
     win = _win(qapp)
     try:
         assert win.ui_mode == "simple"
-        hidden = [win.tabs.tabText(i) for i in range(win.tabs.count()) if not win.tabs.isTabVisible(i)]
-        assert hidden == list(ec.CompanionApp.EXPERT_TABS)
+        # The flow pages are never tabs: the top bar is the only way to reach them.
+        assert all(win.tabs.isTabVisible(i) is False for i in range(4))
+        assert win.tabs.tabBar().isHidden() is True  # nothing left to click down there
         assert win.right_tabs.isTabVisible(2) is True  # Chat stays
         win.set_ui_mode("expert", persist=False)
-        assert all(win.tabs.isTabVisible(i) for i in range(win.tabs.count()))
         assert win.btn_mode_expert.isChecked() is True
+        assert win.tabs.tabBar().isHidden() is False
+        for name in ec.CompanionApp.EXPERT_TABS:
+            assert win.tabs.isTabVisible([win.tabs.tabText(i) for i in range(win.tabs.count())].index(name))
+        assert all(win.tabs.isTabVisible(i) is False for i in range(4))
         win.set_ui_mode("simple", persist=False)
         assert win.btn_mode_simple.isChecked() is True
-        assert win.tabs.isTabVisible(4) is False
+        assert win.tabs.tabBar().isHidden() is True
     finally:
         win.deleteLater()
 
@@ -259,9 +263,9 @@ def test_the_flow_band_takes_the_whole_top_bar(qapp):
         win.show()
         qapp.processEvents()
         bar = win.step_bar
-        assert bar.width() >= win.width() - 40
-        assert bar.height() >= 46
-        assert bar.parent() is win.step_host
+        assert bar.width() == win.width()  # the bar's second tier, edge to edge
+        assert bar.height() >= 44
+        assert bar.parent() is win.centralWidget()
         # four equal slices, each wide enough for its label at any sane size
         rects = [bar._slot_rect(i) for i in range(4)]
         assert rects[0].left() >= 0 and rects[-1].right() <= bar.width()
