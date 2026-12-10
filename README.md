@@ -109,8 +109,8 @@ for the newest 20 runs. `max_rounds` is a setting (1-10, default 5), and queue e
 
 **Who runs where.** The Chat tab and the review drawer both print one line: `chat · critics · writer:
 vibe (shim) | audit · builder: text · <model>`, so the ACP side and the engine's text providers are
-never confused. With `provider_chat = text` the chip names the CLI instead of saying "backend not
-probed yet".
+never confused. It sits on its own line under the header, where it is never cut off. With
+`provider_chat = text` the chip names the CLI instead of saying "backend not probed yet".
 
 **Banner.** The header message is not a log line: info clears itself after 6 s, warnings after 12 s,
 errors stay until clicked, hovering pauses the countdown, and a `+N` badge counts messages that
@@ -124,8 +124,9 @@ Prompts tab. **Rewrite all 3** sits in the drawer header, `draft_specs_after_rev
 automatic pass off, and every review is kept in `reviews/<stamp>.json` inside the workspace.
 
 **The rest of the loop.** A ledger (`ledger.jsonl` + generated `ledger.md`) that is idempotent per
-task+commit, phone notifications over ntfy, and an optional guarded power action (sleep/lock/hibernate/
-shutdown) that refuses to fire while a child process is alive, tasks are pending, or the tree is dirty.
+task+commit, Windows toasts and phone notifications over ntfy, and an optional guarded power action
+(sleep/lock/hibernate/shutdown) that refuses to fire while a child process is alive, tasks are
+pending, or the tree is dirty.
 
 ## Safety model
 
@@ -228,7 +229,8 @@ python -m hal power --action lock --dry-run
 
 ### Standalone executable
 
-A normal build is a folder you can move anywhere:
+The simplest standalone copy is the one GitHub builds on every push; see **Automated builds**
+below. To build it yourself, a normal build is a folder you can move anywhere:
 
 ```bat
 .venv\Scripts\python.exe -m pip install pyinstaller
@@ -244,9 +246,10 @@ so `HAL-1000.exe --console` attaches a console on demand, and an unhandled crash
 from the launcher.
 
 **Automated builds.** [GitHub Actions](.github/workflows/build.yml) runs the test suite and builds
-`HAL-1000.exe` on every push to `main`: the workflow run carries `HAL-1000-windows-x64.zip` as an
-artifact for 14 days. Push a `v*` tag and the same zip is attached to a GitHub Release, but only
-once the tests pass.
+`HAL-1000.exe` on every push to `main`, and whenever **Run workflow** is pressed on the Actions tab.
+Each run carries `HAL-1000-windows-x64.zip` as an artifact for 14 days: download it, unpack it
+anywhere and run `HAL-1000.exe`. Push a `v*` tag and the same zip is attached to a GitHub Release
+instead, but only once the tests pass.
 
 ### Rust gate
 
@@ -572,7 +575,7 @@ through ACP permissions - a runtime that bypasses them makes the deny advisory.
 ## Tests
 
 ```bash
-.venv/Scripts/python.exe -m pytest        # 644 tests, Qt-free core + offscreen UI checks
+.venv/Scripts/python.exe -m pytest        # 721 tests, Qt-free core + offscreen UI checks
 ```
 
 The core (`hal/`) has no Qt import at all, which is what makes the CLI and the tests possible;

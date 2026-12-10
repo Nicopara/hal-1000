@@ -382,7 +382,7 @@ from 66 ms to 52 ms, then both return to calm when the last span closes.
 
 ## Testing
 
-474 tests, and the separation is asserted rather than assumed:
+721 tests, and the separation is asserted rather than assumed:
 
 - `test_engine_qtfree.py` imports the engine with Qt unavailable.
 - `test_batched_audit.py` / `test_cache.py` / `test_chunking.py` cover the money paths with a scripted

@@ -5301,12 +5301,16 @@ class CompanionApp(QMainWindow):
         head.addStretch()
         head.addWidget(self.chk_chat_digest)
         head.addWidget(self.lbl_chat_meta)
+
+        lay.addLayout(head)
+
+        # The roster is too long to share the header row: on a line of its own it is never cut
+        # off, and it never widens the pane however long a model name gets.
         self.lbl_agents = QLabel("")
         self.lbl_agents.setStyleSheet("color:#64748b; font-size:10px;")
         self.lbl_agents.setToolTip("Which agent uses which backend")
-        head.addWidget(self.lbl_agents)
-
-        lay.addLayout(head)
+        self.lbl_agents.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        lay.addWidget(self.lbl_agents)
 
         self.chat_pane = ChatTranscript()
         self.chat_pane.set_handlers(self.on_card_review, self.on_card_promote, self.on_card_to_queue)
