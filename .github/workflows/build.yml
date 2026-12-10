@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # the release job uploads through gh
+  contents: read # only the release job needs more
 
 concurrency:
   group: build-${{ github.ref }}
@@ -45,6 +45,10 @@ jobs:
         run: python -m pip install "PySide6==6.12.1" "pyinstaller==6.22.3"
       - name: Build
         run: python tools/build_exe.py
+      - name: Ship the licences inside the zip
+        run: |
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md -Destination dist/HAL-1000
+          Copy-Item licenses -Destination dist/HAL-1000/licenses -Recurse
       - name: Zip
         # zipfile writes forward slashes, so the archive opens everywhere.
         run: python -m zipfile -c "HAL-1000-windows-x64.zip" "dist/HAL-1000"
@@ -60,6 +64,8 @@ jobs:
     needs: [test, build]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write # attaches the zip through gh
     steps:
       - uses: actions/download-artifact@v8
         with:

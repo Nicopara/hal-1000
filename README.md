@@ -229,8 +229,10 @@ python -m hal power --action lock --dry-run
 
 ### Standalone executable
 
-The simplest standalone copy is the one GitHub builds on every push; see **Automated builds**
-below. To build it yourself, a normal build is a folder you can move anywhere:
+No Python is needed for the prebuilt build: download `HAL-1000-windows-x64.zip` from the
+[latest Release](https://github.com/Nicopara/hal-1000/releases/latest), unpack it anywhere and run
+`HAL-1000.exe`. Every commit on `main` is built as well; see **Automated builds** below. To build
+it yourself, a normal build is a folder you can move anywhere:
 
 ```bat
 .venv\Scripts\python.exe -m pip install pyinstaller
@@ -250,6 +252,9 @@ from the launcher.
 Each run carries `HAL-1000-windows-x64.zip` as an artifact for 14 days: download it, unpack it
 anywhere and run `HAL-1000.exe`. Push a `v*` tag and the same zip is attached to a GitHub Release
 instead, but only once the tests pass.
+
+Each zip carries `LICENSE` and `THIRD_PARTY_NOTICES.md` with a `licenses/` folder: the build
+bundles Qt, Python, OpenSSL and a few smaller libraries under their own licences.
 
 ### Rust gate
 
@@ -382,6 +387,8 @@ stacks/                 stack.json per toolchain: gate, preset, audit globs, def
 tools/                  standalone gate and CRLF scripts
 .github/workflows/      tests, executable build and release on GitHub Actions
 docs/                   architecture, worked example, screenshot
+licenses/               full texts of the third-party licences the Windows build needs
+LICENSE                 MIT
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the data flow and the trust boundaries, and
@@ -580,3 +587,8 @@ through ACP permissions - a runtime that bypasses them makes the deny advisory.
 
 The core (`hal/`) has no Qt import at all, which is what makes the CLI and the tests possible;
 `tests/test_engine_qtfree.py` asserts that separation rather than assuming it.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The Windows build bundles third-party components that keep their own
+licences; they are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
