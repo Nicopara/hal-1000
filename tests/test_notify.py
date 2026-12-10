@@ -1,5 +1,4 @@
 import time
-from pathlib import Path
 
 from hal.notify import Notification, Notifier, format_message, in_quiet_hours
 

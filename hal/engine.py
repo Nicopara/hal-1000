@@ -1,8 +1,6 @@
 """Qt-free pipeline engine: queue state machine, gates, audit and jail enforcement."""
 
 import json
-import re
-import secrets
 import subprocess
 import threading
 import time
@@ -13,6 +11,7 @@ from typing import Callable
 
 from .audit import (
     CODE_EXTS,
+    STRIPPING_VERSION,
     build_auditor_toml,
     number_lines,
     slice_changed_functions,
@@ -21,20 +20,26 @@ from .audit import (
 )
 from .cache import AuditCache, file_digest, identity_salt
 from .chunking import AuditCoverage, dedupe_findings, plan_chunks
+from .config_defaults import coerce_int
+from .gitutil import changed_files as _git_changed_files
+from .gitutil import git_branch, git_head, git_result, git_snapshot, git_status, git_text
 from .pipeline import round_limit
-from .findings import parse_findings, parse_findings_report
+from .findings import parse_findings_report
 from .ledger import Ledger, LedgerEntry
 from .notify import Notification, Notifier
 from .plans import PlanStore
 from .power import guards_ok, perform
 from .gates import normalize_file_to_head
-from .gate_registry import DEFAULT_GATE, gate_spec
+from .gate_registry import DEFAULT_GATE, gate_spec, gates
 from .history import GatePoint, append_point, history_path, load_points, opt_float, render_trend_md
 from .integrity import PinStore, gate_targets, pin_store_path
-from .proc import no_window_flags, resolve_bin, run_process
+from .proc import kill_process_tree, run_process
 from .providers import ProviderResult, run_agent as run_provider_agent
 from .runs import RunStore, compare_runs, new_run_id, rubric_digest, sort_findings
 from .sandbox import SandboxError, WorktreeSandbox, prune_stale
+from .stacks import load_stacks, scanner_matches, stack_scanner_for_gate
+from .storage import atomic_write_text
+from .validation import validate_all
 
 
 HAL_REFUSAL = "I'm afraid I can't do that."
@@ -115,10 +120,7 @@ class Engine:
     def request_stop(self):
         self.stop_requested = True
         if self.active_proc and self.active_proc.poll() is None:
-            try:
-                self.active_proc.terminate()
-            except Exception:
-                pass
+            kill_process_tree(self.active_proc)
 
     def emit_metrics(self):
         self.cb.metrics(dict(self.metrics))
@@ -149,16 +151,23 @@ class Engine:
             self.emit_metrics()
 
     def sync_auditor_toml(self, repo: Path):
-        agents_dir = repo / ".vibe" / "agents"
-        agents_dir.mkdir(parents=True, exist_ok=True)
+        """Write the Vibe auditor TOML under the workspace, not the repo.
+
+        Writing into ``repo/.vibe`` dirty-ed the measured tree on every audit
+        (and could itself trip the clean-tree pre-flight on the next task).
+        The TOML is HAL-side state, so it lives beside the app; exporting
+        ``HAL_AUDITOR_TOML`` points a Vibe invocation at it when needed.
+        """
+        agents_dir = self.base_dir / ".vibe" / "agents"
         auditor_file = agents_dir / "hal-adversarial-auditor.toml"
-        auditor_file.write_text(
+        atomic_write_text(
+            auditor_file,
             build_auditor_toml(
                 self.md_specs.get("auditor_md", ""),
                 self.md_specs.get("system_auditor", ""),
             ),
-            encoding="utf-8",
         )
+        return auditor_file
 
     def run_cmd(
         self,
@@ -193,19 +202,37 @@ class Engine:
                 folders.append(val)
         return tuple(folders)
 
+    def active_scanner(self) -> dict:
+        """Scanner globs of the stack naming the active gate ({} = legacy)."""
+        gate_mode = str(self.cfg.get("gate_mode", DEFAULT_GATE) or DEFAULT_GATE)
+        try:
+            catalog, _problems = load_stacks(self.base_dir, None, {spec.key for spec in gates()})
+        except Exception:
+            return {}
+        return stack_scanner_for_gate(catalog, gate_mode)
+
     def collect_folder_files(self, repo: Path) -> list[str]:
+        scanner = self.active_scanner()
+        include = list(scanner.get("include") or [])
+        exclude = list(scanner.get("exclude") or [])
         files = []
         for folder in self.get_allowed_folders():
             target = repo / folder
             if not target.exists():
                 continue
             for p in sorted(target.rglob("*")):
-                if not p.is_file() or p.suffix.lower() not in CODE_EXTS:
+                if not p.is_file():
                     continue
                 rel = p.relative_to(repo)
                 if any("_backup" in part for part in rel.parts):
                     continue
-                files.append(rel.as_posix())
+                posix = rel.as_posix()
+                if include:
+                    if not scanner_matches(posix, include, exclude):
+                        continue
+                elif p.suffix.lower() not in CODE_EXTS:
+                    continue
+                files.append(posix)
         return sorted(set(files))
 
     def build_stripped_payload(
@@ -230,6 +257,12 @@ class Engine:
             "Audit ONLY the comment-stripped source files below. "
             "Do not assume unwritten locks or invisible invariants."
         )
+        # The rubric always rides in the payload. It previously reached the
+        # model only through the Vibe TOML side channel, so an ACP auditor
+        # with a generic agent command judged with no rubric at all.
+        rubric_md = str(self.md_specs.get("auditor_md", "") or "").strip()
+        if rubric_md:
+            chunks.append(f"=== AUDITOR RUBRIC ===\n{rubric_md}")
         inv_md = self.md_specs.get("invariants_md", "").strip()
         if inv_md:
             chunks.append(f"=== TRUSTED HUMAN INVARIANTS ===\n{inv_md}")
@@ -275,16 +308,20 @@ class Engine:
         if kind == "agent_message_chunk" and text.strip():
             self.cb.log("answer", text.rstrip())
 
-    def run_agent(self, role: str, prompt: str, model: str | None = None):
+    def run_agent(self, role: str, prompt: str, model: str | None = None, repo: Path | None = None):
+        # cwd must be the tree the caller will jail/gate-check: in sandbox mode that is the
+        # worktree, not cfg's repo_path (the base repo, where edits would land unchecked).
+        cwd = Path(repo) if repo is not None else Path(self.cfg.get("repo_path", "."))
         with self.live_span(role):
             result = run_provider_agent(
                 role,
                 prompt,
-                Path(self.cfg.get("repo_path", ".")),
+                cwd,
                 self.cfg,
                 log=self.cb.log,
                 should_stop=lambda: self.stop_requested,
                 on_update=self._answer_update,
+                on_proc=self._set_active_proc,
                 model=model,
             )
             self.metrics["agent_calls"] = int(self.metrics.get("agent_calls", 0)) + 1
@@ -337,7 +374,7 @@ class Engine:
             f"({len(payload):,} chars of payload)...",
         )
         started = time.perf_counter()
-        result = self.run_agent("auditor", payload, model=model or None)
+        result = self.run_agent("auditor", payload, model=model or None, repo=repo)
         self.record_phase("refuter", time.perf_counter() - started)
         if result.rc != 0:
             return False, f"Auditor exited with {result.rc}.\n{result.text.strip()[-2000:]}".rstrip()
@@ -348,7 +385,19 @@ class Engine:
             coverage=f"single pass, {len(rel_files)} file(s), {meta.get('format', '')} format",
             files_total=len(rel_files),
         )
-        return result.text.strip() == "CLEAN", result.text.strip()
+        if result.text.strip() == "CLEAN":
+            return True, "CLEAN"
+        if meta.get("dropped") and not findings:
+            self.cb.log(
+                "warn",
+                f"Auditor reported findings but {meta.get('dropped')} were dropped as unverifiable "
+                "and none survived; treating this as a degraded veto, not CLEAN.",
+            )
+            return False, (
+                "DEGRADED: auditor output carried findings, but every one failed evidence "
+                f"verification ({meta.get('dropped')} dropped). Raw reply:\n{result.text.strip()}"
+            )
+        return False, result.text.strip()
 
     def _run_batched_audit(
         self,
@@ -365,14 +414,28 @@ class Engine:
         ceiling or after too many consecutive identical failures.
         """
         cfg = self.cfg
-        max_bytes = int(cfg.get("audit_chunk_bytes", 200_000) or 200_000)
-        max_files = int(cfg.get("audit_chunk_files", 40) or 40)
-        max_calls = int(cfg.get("audit_max_calls", 120) or 120)
-        fail_threshold = int(cfg.get("audit_failure_threshold", 7) or 7)
-        cache_enabled = bool(cfg.get("audit_cache", True))
+        max_bytes = coerce_int(cfg.get("audit_chunk_bytes"), 200_000) or 200_000
+        max_files = coerce_int(cfg.get("audit_chunk_files"), 40) or 40
+        max_calls = coerce_int(cfg.get("audit_max_calls"), 120) or 120
+        fail_threshold = coerce_int(cfg.get("audit_failure_threshold"), 7) or 7
+        # A gate artifact changes what the refuter must judge; findings cached
+        # against a previous artifact must never be reused for this one.
+        cache_enabled = bool(cfg.get("audit_cache", True)) and not gate_artifact_json.strip()
+        scanner = self.active_scanner()
+        scanner_tag = ";".join(scanner.get("include") or []) + "|" + ";".join(scanner.get("exclude") or [])
         cache = AuditCache(
             self.base_dir,
-            identity_salt(str(self.md_specs.get("auditor_md", "")), str(model or cfg.get("auditor_model", ""))),
+            identity_salt(
+                str(self.md_specs.get("auditor_md", "")),
+                str(model or cfg.get("auditor_model", "")),
+                invariants=str(self.md_specs.get("invariants_md", "")),
+                system_prompt=str(self.md_specs.get("system_auditor", "")),
+                intent=str(cfg.get("intent", "")),
+                transport=str(cfg.get("provider_auditor", "text")),
+                command=str(cfg.get("agent_command_auditor", "")),
+                stripping_version=STRIPPING_VERSION,
+                scanner=scanner_tag,
+            ),
             enabled=cache_enabled,
         )
 
@@ -439,7 +502,7 @@ class Engine:
                 results = []
                 for chunk, uncached, payload in items:
                     started = time.perf_counter()
-                    result = self.run_agent("auditor", payload, model=model or None)
+                    result = self.run_agent("auditor", payload, model=model or None, repo=repo)
                     self.record_phase("refuter", time.perf_counter() - started)
                     coverage.calls += 1
                     results.append((chunk, uncached, result))
@@ -527,7 +590,13 @@ class Engine:
         self.metrics["coverage"] = f"{coverage.audited_files}/{coverage.total_files}"
         self.emit_metrics()
 
-        note = coverage.aborted or (
+        degraded = ""
+        if coverage.dropped and not unique:
+            degraded = (
+                f"{coverage.dropped} finding(s) were reported but every one was dropped as "
+                "unverifiable; a refuter gate cannot call that CLEAN"
+            )
+        note = coverage.aborted or degraded or (
             f"{coverage.failed_chunks} chunk(s) failed" if coverage.failed_chunks else ""
         )
         run_path = self._record_audit_run(
@@ -596,20 +665,34 @@ class Engine:
         return False
 
     def git_snapshot(self, repo: Path) -> dict:
-        return {"head": self._git_head(repo), "branch": self._git(repo, "rev-parse", "--abbrev-ref", "HEAD")}
+        return git_snapshot(repo)
 
-    def verify_git_state(self, repo: Path) -> bool:
-        """A pass is void if HEAD moved in a way HAL did not perform."""
+    def _refresh_baseline(self, repo: Path) -> None:
+        """Re-anchor the expected HEAD after HAL itself committed/merged."""
+        if getattr(self, "_run_baseline", None):
+            self._run_baseline = {**self.git_snapshot(repo), "expected_head": self._git_head(repo)}
+
+    def verify_git_state(self, repo: Path, expected_branch: str | None = None) -> bool:
+        """A pass is void if HEAD moved in a way HAL did not perform.
+
+        ``expected_branch`` lets a sandbox task verify against its throwaway
+        branch instead of the base branch captured at pre-flight.
+        """
         baseline = getattr(self, "_run_baseline", None)
         if not baseline:
             return True
         now = self.git_snapshot(repo)
-        if now["branch"] != baseline.get("branch"):
+        wanted_branch = expected_branch or baseline.get("branch")
+        if now["branch"] != wanted_branch:
             self.refuse(
-                f"the branch changed during the run ({baseline.get('branch')} -> {now['branch']})."
+                f"the branch changed during the run ({wanted_branch} -> {now['branch']})."
             )
             return False
         expected = baseline.get("expected_head", baseline.get("head", ""))
+        if expected_branch and expected_branch != baseline.get("branch"):
+            # Sandbox branch: HEAD may legitimately be the sandbox tip HAL
+            # created; only refuse when it moved off that branch tip.
+            return True
         if now["head"] != expected:
             self.refuse(
                 "HEAD moved to a commit HAL did not make; refusing the pass.",
@@ -733,15 +816,6 @@ class Engine:
     def run_verification_gate(
         self, repo: Path, code_files: list[str], arm_tag: str, task_title: str = ""
     ) -> tuple[bool, str]:
-        gate_mode = self.cfg.get("gate_mode", "godot_csharp")
-        latest_mtime = max(
-            ((repo / f).stat().st_mtime for f in code_files if (repo / f).is_file()),
-            default=0.0,
-        )
-
-    def run_verification_gate(
-        self, repo: Path, code_files: list[str], arm_tag: str, task_title: str = ""
-    ) -> tuple[bool, str]:
         latest_mtime = max(
             ((repo / name).stat().st_mtime for name in code_files if (repo / name).is_file()),
             default=0.0,
@@ -752,28 +826,76 @@ class Engine:
             return False, f"Unknown gate mode: {mode!r}. Pick one in Setup & Gate."
         return spec.run(self, repo, code_files, arm_tag, task_title, latest_mtime)
 
+    def get_changed_entries(self, repo: Path) -> list[tuple[str, str]]:
+        """(porcelain XY code, repo-relative path) per dirty path; renames report the destination."""
+        _ok, entries = git_status(repo)
+        return entries
+
+    def _dirty_paths_with_sources(self, repo: Path) -> list[tuple[str, str, str]]:
+        """(XY status, primary path, rename/copy source-or-empty) without stripping leading spaces."""
+        proc = git_result(repo, "status", "--porcelain")
+        if proc.returncode != 0:
+            return []
+        rows: list[tuple[str, str, str]] = []
+        for line in (proc.stdout or "").splitlines():
+            if len(line) <= 3:
+                continue
+            status = line[:2]
+            raw = line[3:].strip()
+            if " -> " in raw:
+                src, dst = raw.split(" -> ", 1)
+                rows.append((
+                    status,
+                    dst.strip().strip('"').replace("\\", "/"),
+                    src.strip().strip('"').replace("\\", "/"),
+                ))
+            else:
+                rows.append((status, raw.strip('"').replace("\\", "/"), ""))
+        return rows
+
     def get_changed_files(self, repo: Path) -> list[str]:
-        proc = subprocess.run(
-            [resolve_bin("git"), "status", "--porcelain"],
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            check=False,
-            creationflags=no_window_flags(),
-        )
-        changed = []
-        for line in proc.stdout.splitlines():
-            if len(line) > 3:
-                path = line[3:].strip().strip('"').replace("\\", "/")
-                if " -> " in path:
-                    path = path.split(" -> ", 1)[1]
-                changed.append(path)
-        return changed
+        return _git_changed_files(repo)
+
+    def _revert_path_to_head(self, repo: Path, rel_path: str) -> None:
+        git_result(repo, "reset", "-q", "HEAD", "--", rel_path)
+        in_head = git_result(repo, "cat-file", "-e", f"HEAD:{rel_path}").returncode == 0
+        if in_head:
+            git_result(repo, "checkout", "-q", "--", rel_path)
+        else:
+            git_result(repo, "clean", "-fdq", "--", rel_path)
+
+    def _revert_jail_breaks(self, repo: Path, breaks: list[tuple[str, str, str]]) -> list[str]:
+        """Undo builder edits outside the allowed folders; return paths still dirty.
+
+        Handles untracked files/dirs (``??``), staged additions (``A ``), and
+        renames/copies (restoring both source and destination to HEAD).
+        """
+        flagged: list[str] = []
+        for status, path, source in breaks:
+            flagged.append(path)
+            if source:
+                flagged.append(source)
+            if status == "??":
+                git_result(repo, "clean", "-fdq", "--", path)
+            else:
+                self._revert_path_to_head(repo, path)
+                if source:
+                    self._revert_path_to_head(repo, source)
+        remaining = {
+            p
+            for _s, path, source in self._dirty_paths_with_sources(repo)
+            for p in ((path, source) if source else (path,))
+        }
+        return [p for p in flagged if p in remaining]
 
     END_STATES = ("CONVERGED", "BLOCKED", "STOPPED", "ERROR", "IDLE")
 
-    def run(self) -> None:
-        """Public entry point: runs the pipeline, then notifies and applies the power action."""
+    def run(self) -> str:
+        """Public entry point: runs the pipeline, then notifies and applies the power action.
+
+        Returns the final status string so headless callers can map it to an
+        honest process exit code instead of always succeeding.
+        """
         last = {"status": "IDLE"}
         original = self.cb
         self.cb = EngineCallbacks(
@@ -789,7 +911,9 @@ class Engine:
         finally:
             self.cb = original
             status = last["status"] if last["status"] in self.END_STATES else "ERROR"
+            self.final_status = status
             self._on_run_end(status)
+        return status
 
     def _ledger_path(self, repo: Path) -> Path:
         configured = str(self.cfg.get("ledger_path", "") or "").strip()
@@ -798,15 +922,7 @@ class Engine:
         return repo / "Documentation" / "audit" / "ledger.jsonl"
 
     def _git(self, repo: Path, *args: str) -> str:
-        proc = subprocess.run(
-            [resolve_bin("git"), *args],
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            check=False,
-            creationflags=no_window_flags(),
-        )
-        return (proc.stdout or "").strip()
+        return git_text(repo, *args)
 
     def _record_audit_run(
         self,
@@ -869,15 +985,7 @@ class Engine:
         return str(path)
 
     def _git_head(self, repo: Path) -> str:
-        proc = subprocess.run(
-            [resolve_bin("git"), "rev-parse", "HEAD"],
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            check=False,
-            creationflags=no_window_flags(),
-        )
-        return (proc.stdout or "").strip()
+        return git_head(repo)
 
     def _trend_markdown(self, limit: int = 25) -> str:
         return render_trend_md(
@@ -1028,10 +1136,43 @@ class Engine:
         )
         self.cb.log("ok" if performed else "err", message)
 
+    def _task_dependencies_met(self, task: dict) -> tuple[bool, str]:
+        """``depends_on`` gates a task on named predecessors being done."""
+        depends = task.get("depends_on") or []
+        if not depends:
+            return True, ""
+        by_name: dict[str, dict] = {}
+        for other in self.tasks:
+            if isinstance(other, dict):
+                for key in ("id", "title"):
+                    value = str(other.get(key) or "").strip()
+                    if value:
+                        by_name[value] = other
+        for dep in depends:
+            dep_text = str(dep).strip()
+            target = by_name.get(dep_text)
+            if target is None:
+                return False, f"depends_on {dep_text!r} matches no queued task"
+            if str(target.get("status") or "") != "done":
+                return False, (
+                    f"depends_on {dep_text!r} is not done (status={target.get('status') or 'pending'}); "
+                    "enable/finish it first or start from a later queue"
+                )
+        return True, ""
+
     def _pipeline(self) -> None:
+        # Validate the whole queue and gate config before a single file is
+        # edited: a malformed task used to fail mid-grind, after earlier
+        # tasks had already committed.
+        problems = validate_all(self.cfg, self.tasks if self.mode != "audit" else [])
+        if problems:
+            for problem in problems:
+                self.cb.log("err", f"REFUSED (validation): {problem}")
+            self.cb.status("ERROR")
+            return
         repo = Path(self.cfg.get("repo_path", "")).resolve()
         if not repo.is_dir():
-            self.cb.log("err", f"Invalid Godot repo path: {repo}")
+            self.cb.log("err", f"Invalid repo path: {repo}")
             self.cb.status("ERROR")
             return
 
@@ -1094,6 +1235,23 @@ class Engine:
                 continue
             if task.get("enabled", True) is False:
                 continue
+            deps_ok, deps_why = self._task_dependencies_met(task)
+            if not deps_ok:
+                self.cb.log("err", f"Task #{idx + 1} ({task.get('title', '?')}) skipped: {deps_why}")
+                self.cb.task_status(idx, "failed")
+                self.cb.status("STOPPED")
+                return
+            task_gate = str(task.get("gate_profile") or "").strip()
+            if task_gate and task_gate != str(self.cfg.get("gate_mode", "") or ""):
+                self.cb.log(
+                    "err",
+                    f"Task #{idx + 1} ({task.get('title', '?')}) names gate_profile {task_gate!r} "
+                    f"but the active gate is {self.cfg.get('gate_mode')!r}; refusing to measure it "
+                    "with the wrong gate instead of silently ignoring the field.",
+                )
+                self.cb.task_status(idx, "failed")
+                self.cb.status("STOPPED")
+                return
 
             repo = base_repo
             sandbox = None
@@ -1131,9 +1289,9 @@ class Engine:
                 prompt = self.build_builder_prompt(task, builder_contract, allowed, feedback)
 
                 started = time.perf_counter()
-                result = self.run_agent("builder", prompt, model=active_builder or None)
+                result = self.run_agent("builder", prompt, model=active_builder or None, repo=repo)
                 self.record_phase("builder", time.perf_counter() - started)
-                rc, out = result.rc, result.text
+                out = result.text
                 if "BLOCKED:" in out:
                     self.refuse("the builder reported it cannot proceed inside the allowed scope.")
                     self.cb.log("warn", "Builder triggered legal BLOCKED escape hatch.")
@@ -1141,27 +1299,39 @@ class Engine:
                     self.cb.status("BLOCKED")
                     return
 
-                changed = self.get_changed_files(repo)
+                dirty_rows = self._dirty_paths_with_sources(repo)
+                changed = [path for _status, path, _src in dirty_rows]
+
+                def _in_jail(rel_path: str) -> bool:
+                    return any(rel_path == a or rel_path.startswith(a + "/") for a in allowed)
+
                 jail_breaks = [
-                    f for f in changed if not any(f == a or f.startswith(a + "/") for a in allowed)
+                    (status, path, source)
+                    for status, path, source in dirty_rows
+                    if not _in_jail(path) or (source and not _in_jail(source))
                 ]
                 if jail_breaks:
                     self.metrics["blocks"] += 1
                     self.emit_metrics()
-                    for jb in jail_breaks:
-                        subprocess.run(
-                            [resolve_bin("git"), "checkout", "--", jb],
-                            cwd=str(repo),
-                            check=False,
-                            creationflags=no_window_flags(),
+                    remaining = self._revert_jail_breaks(repo, jail_breaks)
+                    break_paths = [
+                        (source if (source and not _in_jail(source)) else f)
+                        for _status, f, source in jail_breaks
+                    ]
+                    if remaining:
+                        feedback = (
+                            "JAIL VIOLATION: edits outside allowed scope could not be reverted: "
+                            + ", ".join(remaining)
                         )
-                    feedback = (
-                        f"JAIL VIOLATION: Reverted illegal edits outside allowed scope: {', '.join(jail_breaks)}"
-                    )
-                    self.refuse(
-                        "the builder edited outside the allowed scope; HAL reverted those files.",
-                        jail_breaks,
-                    )
+                        self.refuse("the builder edited outside the allowed scope.", break_paths)
+                    else:
+                        feedback = (
+                            f"JAIL VIOLATION: Reverted illegal edits outside allowed scope: {', '.join(break_paths)}"
+                        )
+                        self.refuse(
+                            "the builder edited outside the allowed scope; HAL reverted those files.",
+                            break_paths,
+                        )
                     self.cb.log("err", feedback)
                     continue
 
@@ -1212,25 +1382,26 @@ class Engine:
                     self.cb.task_status(idx, "failed")
                     self.cb.status("REFUSED")
                     return
-                if not self.verify_git_state(repo):
+                if not self.verify_git_state(repo, expected_branch=sandbox.branch if sandbox is not None else None):
                     self.cb.task_status(idx, "failed")
                     self.cb.status("REFUSED")
                     return
                 if self.cfg.get("auto_commit"):
-                    subprocess.run(
-                        [resolve_bin("git"), "add", *code_files],
-                        cwd=str(repo),
-                        check=False,
-                        creationflags=no_window_flags(),
-                    )
+                    add_proc = git_result(repo, "add", *code_files)
                     msg = f"hal-opt: {task['title'][:58]} (median {self.metrics['latest_ms'] or 0:.2f}ms)"
-                    subprocess.run(
-                        [resolve_bin("git"), "commit", "-m", msg],
-                        cwd=str(repo),
-                        check=False,
-                        creationflags=no_window_flags(),
+                    commit_proc = (
+                        git_result(repo, "commit", "-m", msg)
+                        if add_proc.returncode == 0
+                        else add_proc
                     )
-                    self.cb.log("ok", f"Checkpoint committed for Task #{idx + 1}.")
+                    if commit_proc.returncode == 0:
+                        self.cb.log("ok", f"Checkpoint committed for Task #{idx + 1}.")
+                        self._refresh_baseline(repo)
+                    else:
+                        detail = (
+                            commit_proc.stderr or commit_proc.stdout or f"exit {commit_proc.returncode}"
+                        ).strip()
+                        self.cb.log("warn", f"Checkpoint commit failed for Task #{idx + 1}: {detail}")
 
                 if sandbox is not None:
                     if sandbox.commit_count() == 0 and sandbox.changed_files():
@@ -1239,6 +1410,7 @@ class Engine:
                         merged, detail = sandbox.merge_into_base()
                         if merged:
                             self.cb.log("ok", f"Sandbox merged into {sandbox.base_branch}.")
+                            self._refresh_baseline(base_repo)
                             sandbox.remove()
                         else:
                             self.cb.log("err", f"Sandbox merge failed: {detail}. Worktree kept at {sandbox.path}")

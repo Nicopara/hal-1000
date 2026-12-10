@@ -1,4 +1,3 @@
-from pathlib import Path
 
 from hal.power import action_command, guards_ok, perform
 

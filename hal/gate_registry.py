@@ -14,10 +14,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable
 
+from .config_defaults import DEFAULT_GATE  # noqa: F401  (re-exported: callers import it from here)
 from .gate_modes import run_cargo_gate_mode, run_generic_script_gate, run_godot_gate
 
-DEFAULT_GATE = "godot_csharp"
-
+# ``DEFAULT_GATE`` is owned by ``config_defaults`` (a leaf module) so that this
+# registry can import the runners without an import cycle.
 
 @dataclass(frozen=True)
 class GateField:

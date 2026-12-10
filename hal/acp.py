@@ -15,9 +15,12 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from .proc import no_window_flags, resolve_bin
+from collections import deque
+
+from .proc import child_env, kill_process_tree, no_window_flags, resolve_bin
 
 PROTOCOL_VERSION = 1
+MAX_STDERR_LINES = 200
 PermissionPolicy = Callable[[dict], str | None]
 
 IMAGE_MEDIA_TYPES = {
@@ -93,28 +96,140 @@ def deny_all(_request: dict) -> str | None:
     return None
 
 
-def readonly_policy(request: dict) -> str | None:
-    """Allow inspection, deny anything that could mutate the repo or run a command.
+PATH_KEYS = (
+    "path", "file", "filepath", "file_path", "uri", "url", "target", "destination", "source",
+    "old_path", "new_path", "relativepath", "relpath", "workspacepath",
+    "relative_workspace_path", "filename", "dir", "directory", "folder", "cwd",
+)
 
-    The engine's jail is post-hoc and only covers the builder; this is the front-line guard that
-    keeps a conversational agent from being able to dirty the tree at all.
+
+def _iter_strings(value, depth: int = 0):
+    if depth > 4:
+        return
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _iter_strings(item, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _iter_strings(item, depth + 1)
+
+
+def _tool_paths(raw_input, base: Path | None = None) -> list[Path]:
+    """Candidate filesystem paths mentioned in a permission request.
+
+    A relative path is the agent's, so it is anchored at the session cwd
+    (``base``) rather than at HAL's own working directory, which is wherever
+    the app happened to be launched from.
+    """
+    found: list[Path] = []
+    if isinstance(raw_input, dict):
+        stack = [raw_input]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, dict):
+                for key, value in current.items():
+                    lowered = str(key).lower()
+                    if lowered in PATH_KEYS and isinstance(value, str) and value.strip():
+                        text = value.strip()
+                        if text.startswith("file://"):
+                            text = text[len("file://"):]
+                        candidate = Path(text)
+                        if base is not None and not candidate.is_absolute():
+                            candidate = Path(base) / candidate
+                        found.append(candidate)
+                    elif isinstance(value, (dict, list)):
+                        stack.append(value)
+            elif isinstance(current, list):
+                stack.extend(current)
+    return found
+
+
+def _resolved(path: Path) -> Path:
+    try:
+        return path.resolve(strict=False)
+    except OSError:
+        return path.absolute()
+
+
+def _inside(path: Path, roots) -> bool:
+    resolved = _resolved(path)
+    for root in roots:
+        if not root:
+            continue
+        root_resolved = _resolved(Path(root))
+        try:
+            resolved.relative_to(root_resolved)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _denied_surface(path: Path, app_roots=()) -> bool:
+    """HAL's own code, prompts, pin store and any ``.git`` are never tool targets."""
+    parts = {part.lower() for part in _resolved(path).parts}
+    if ".git" in parts:
+        return True
+    return _inside(path, app_roots)
+
+
+def readonly_policy(
+    request: dict,
+    repo: Path | None = None,
+    allowed_read_roots=(),
+    deny_roots=(),
+) -> str | None:
+    """Allow inspection inside the repo (or explicit read roots); deny the rest.
+
+    Path-aware successor to the old substring check: a read tool pointed
+    outside the repo is denied even when its kind/title look innocent, and
+    anything mutating or executing is denied outright. HAL's own surfaces in
+    ``deny_roots`` (app code, prompt specs, gate pins) and every ``.git`` are
+    off limits even when they sit inside the repo. Requests without a
+    discernible path keep the legacy verb check so tool shapes we have not
+    seen still fail closed on writes.
     """
     tool = request.get("tool_call") or {}
     kind = str(tool.get("kind") or "").strip().lower()
     title = str(tool.get("title") or "").strip().lower()
     raw_input = tool.get("rawInput")
     haystack = " ".join([kind, title, str(raw_input)[:400] if raw_input else ""]).lower()
-    if any(hint in haystack for hint in MUTATING_HINTS + EXECUTING_HINTS):
+    if any(hint in haystack for hint in MUTATING_HINTS + EXECUTING_HINTS + NETWORK_HINTS):
         return None
-    return "allow" if kind in READ_ONLY_KINDS else None
+    if kind not in READ_ONLY_KINDS:
+        return None
+    roots = [repo] if repo else []
+    roots.extend(allowed_read_roots or ())
+    paths = _tool_paths(raw_input, repo)
+    if paths and roots:
+        return "allow" if all(_inside(p, roots) and not _denied_surface(p, deny_roots) for p in paths) else None
+    if paths and not roots:
+        # No boundary configured at all: only the verb check stands between
+        # this agent and the filesystem, so deny rather than guess.
+        return None
+    return "allow"
 
 
-def sandboxed_builder_policy(request: dict) -> str | None:
-    """Allow reading and editing, deny anything that executes or reaches the network.
+def sandboxed_builder_policy(
+    request: dict,
+    repo: Path | None = None,
+    allowed_folders=(),
+    deny_roots=(),
+) -> str | None:
+    """Allow reading/editing inside the write jail; deny execution, network,
+    and any path outside ``repo`` + ``allowed_folders`` (or on the deny list:
+    HAL's app dir, prompts, pin store, ``.git``).
 
-    The builder needs file writes to do its job; it does not need a general shell to edit a file.
-    Denying execution keeps the agent inside the write jail for real, instead of relying on a
-    post-hoc git revert after it has already run something.
+    The builder needs file writes to do its job; it does not need a general
+    shell to edit a file. Denying execution keeps the agent inside the write
+    jail for real, instead of relying on a post-hoc git revert after it has
+    already run something.
+
+    A write whose target path cannot be read from the request is denied once
+    a repository boundary exists: HAL cannot jail what it cannot see. Without
+    a boundary (``repo is None``) only the verb check applies, as before.
     """
     tool = request.get("tool_call") or {}
     kind = str(tool.get("kind") or "").strip().lower()
@@ -123,11 +238,49 @@ def sandboxed_builder_policy(request: dict) -> str | None:
     haystack = " ".join([kind, title, str(raw_input)[:400] if raw_input else ""]).lower()
     if any(hint in haystack for hint in EXECUTING_HINTS + NETWORK_HINTS):
         return None
-    if kind in READ_ONLY_KINDS:
-        return "allow"
-    if any(hint in haystack for hint in MUTATING_HINTS):
-        return "allow"
-    return None
+    is_read = kind in READ_ONLY_KINDS
+    is_write = any(hint in haystack for hint in MUTATING_HINTS)
+    if not is_read and not is_write:
+        return None
+    if repo is None:
+        return "allow" if (is_read or is_write) else None
+    paths = _tool_paths(raw_input, repo)
+    if not paths:
+        # Reads without a path (a directory listing of the session cwd) are
+        # harmless; a write HAL cannot locate is not something it can jail.
+        return "allow" if is_read and not is_write else None
+    if any(_denied_surface(p, deny_roots) for p in paths):
+        return None
+    if is_write:
+        write_roots = [Path(repo) / folder for folder in (allowed_folders or ())]
+        if not write_roots:
+            write_roots = [Path(repo)]
+        if not all(_inside(p, write_roots) for p in paths):
+            return None
+    else:
+        # Reads anywhere inside the repo are fine; reads outside it are
+        # not the builder's business.
+        if not all(_inside(p, [Path(repo)]) for p in paths):
+            return None
+    return "allow"
+
+
+def make_readonly_policy(
+    repo: Path | None = None,
+    allowed_read_roots=(),
+    deny_roots=(),
+) -> PermissionPolicy:
+    def policy(request: dict) -> str | None:
+        return readonly_policy(request, repo=repo, allowed_read_roots=allowed_read_roots, deny_roots=deny_roots)
+
+    return policy
+
+
+def make_builder_policy(repo: Path | None = None, allowed_folders=(), deny_roots=()) -> PermissionPolicy:
+    def policy(request: dict) -> str | None:
+        return sandboxed_builder_policy(request, repo=repo, allowed_folders=allowed_folders, deny_roots=deny_roots)
+
+    return policy
 
 
 class AcpClient:
@@ -147,14 +300,14 @@ class AcpClient:
         self.command = [resolve_bin(command[0]), *list(command[1:])] if command else []
         self.cwd = Path(cwd)
         self.timeout = float(timeout)
-        self.max_seconds = None if max_seconds is None else float(max_seconds)
+        self.max_seconds = float(max_seconds) if max_seconds is not None else 1800.0
         self.log = log or (lambda _level, _text: None)
         self.should_stop = should_stop or (lambda: False)
         self.policy = policy
         self.env = env
         self._proc: subprocess.Popen | None = None
         self._messages: queue.Queue = queue.Queue()
-        self._stderr: list[str] = []
+        self._stderr: deque[str] = deque(maxlen=MAX_STDERR_LINES)
         self._threads: list[threading.Thread] = []
         self._next_id = 0
 
@@ -171,11 +324,13 @@ class AcpClient:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
-                env=self.env,
+                env=self.env if self.env is not None else child_env(provider=True),
                 creationflags=no_window_flags(),
             )
         except FileNotFoundError as exc:
             raise AcpError(f"agent not found: {self.command[0]} ({exc})") from exc
+        except OSError as exc:
+            raise AcpError(f"agent could not start: {self.command[0]} ({exc})") from exc
         self._threads = [
             threading.Thread(target=self._read_stdout, daemon=True),
             threading.Thread(target=self._read_stderr, daemon=True),
@@ -185,15 +340,11 @@ class AcpClient:
 
     def close(self) -> None:
         if self._proc and self._proc.poll() is None:
-            try:
-                self._proc.terminate()
-                self._proc.wait(timeout=5)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
+            kill_process_tree(self._proc)
         self._proc = None
+
+    def alive(self) -> bool:
+        return bool(self._proc and self._proc.poll() is None)
 
     def __enter__(self) -> "AcpClient":
         self.start()
@@ -222,8 +373,11 @@ class AcpClient:
     def _send(self, payload: dict) -> None:
         if not self._proc or not self._proc.stdin:
             raise AcpError("agent is not running")
-        self._proc.stdin.write(json.dumps(payload) + "\n")
-        self._proc.stdin.flush()
+        try:
+            self._proc.stdin.write(json.dumps(payload) + "\n")
+            self._proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            raise AcpError(f"agent stdin closed ({exc.__class__.__name__}): {exc}") from exc
 
     def _stderr_tail(self) -> str:
         return "\n".join(self._stderr[-20:])
@@ -310,7 +464,7 @@ class AcpClient:
     def initialize(self) -> dict:
         result = self._request(
             "initialize",
-            {"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": {"fs": {}, "terminal": {}}},
+            {"protocolVersion": PROTOCOL_VERSION, "clientCapabilities": {}},
         )
         agent = result.get("agentInfo") or {}
         self.log(

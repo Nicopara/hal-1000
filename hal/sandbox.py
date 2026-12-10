@@ -14,7 +14,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from .proc import no_window_flags, resolve_bin
+from .gitutil import parse_porcelain
 
 WORKTREES_DIRNAME = "worktrees"
 BRANCH_PREFIX = "hal-sandbox"
@@ -25,19 +25,15 @@ class SandboxError(RuntimeError):
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [resolve_bin("git"), *args],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-        check=False,
-        creationflags=no_window_flags(),
-    )
+    from .gitutil import git_result
+
+    return git_result(repo, *args)
 
 
 def _slug(text: str, fallback: str = "task") -> str:
-    cleaned = "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in str(text or "")).strip("-")
-    return (cleaned[:40].lower() or fallback)
+    from .textutil import slugify
+
+    return slugify(text, fallback=fallback, limit=40)
 
 
 class WorktreeSandbox:
@@ -73,7 +69,7 @@ class WorktreeSandbox:
 
     def changed_files(self) -> list[str]:
         proc = _git(self.path, "status", "--porcelain")
-        return [line[3:].strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        return [path for _status, path in parse_porcelain(proc.stdout or "")]
 
     def commit(self, message: str) -> bool:
         _git(self.path, "add", "-A")

@@ -1,4 +1,3 @@
-from pathlib import Path
 
 from hal.ledger import Ledger, LedgerEntry
 

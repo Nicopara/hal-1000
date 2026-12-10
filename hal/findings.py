@@ -253,19 +253,22 @@ def parse_findings_report(raw_report: str, repo: Path | None = None) -> tuple[li
     payload = extract_json_block(raw_report)
     if isinstance(payload, dict) and isinstance(payload.get("findings"), list):
         payload = payload["findings"]
+    raw_malformed = 0
     if isinstance(payload, list):
         fmt = "json"
         for item in payload:
             task = _task_from_json(item)
             if task is not None:
                 tasks.append(task)
+            else:
+                raw_malformed += 1
     else:
         blocks = [b.strip() for b in raw_report.split("---FINDING---") if b.strip()]
         if len(blocks) <= 1 and "### " in raw_report:
             blocks = [b.strip() for b in re.split(r"(?=^### )", raw_report, flags=re.M) if b.strip()]
         tasks = [_task_from_markdown(block) for block in blocks]
 
-    dropped_reasons: list[str] = []
+    dropped_reasons: list[str] = [f"?: malformed JSON finding item dropped"] * raw_malformed
     kept: list[dict] = []
     for task in tasks:
         if repo is None:

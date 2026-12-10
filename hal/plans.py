@@ -47,16 +47,16 @@ class PlanStore:
         return path if path.is_file() else None
 
     def save(self, slug: str, text: str, archive: bool = True) -> Path:
+        from .storage import atomic_write_text
+
         path = self.path_for(slug)
-        path.parent.mkdir(parents=True, exist_ok=True)
         body = (text or "").strip()
         if archive and path.is_file():
             previous = path.read_text(encoding="utf-8", errors="replace")
             history = self.folder() / HISTORY_DIRNAME
-            history.mkdir(parents=True, exist_ok=True)
             stamp = time.strftime("%Y%m%d-%H%M%S")
-            (history / f"{path.stem}-{stamp}.md").write_text(previous, encoding="utf-8")
-        path.write_text(body + "\n", encoding="utf-8")
+            atomic_write_text(history / f"{path.stem}-{stamp}.md", previous)
+        atomic_write_text(path, body + "\n")
         return path
 
     def load(self, slug_or_path: str, limit: int = MAX_PLAN_CHARS) -> str:

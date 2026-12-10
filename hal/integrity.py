@@ -12,11 +12,12 @@ pretend to have.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .storage import load_json
 
 PINS_FILENAME = "gate_pins.json"
 
@@ -31,6 +32,55 @@ def pin_store_path(explicit: str = "") -> Path:
     if raw:
         return Path(raw)
     return appdata_dir() / PINS_FILENAME
+
+
+def protected_roots(cfg: dict | None = None, app_dir: Path | str | None = None, repo: Path | str | None = None) -> list[Path]:
+    """HAL's own surfaces, which no agent tool call may touch.
+
+    The app code, the prompt specs, the gate pins and the stack catalog are
+    what decide pass/fail; an agent that can edit them can edit its own
+    judge. When the install directory does not contain the repository the
+    whole directory is denied; when HAL lives *inside* the user's repo (a
+    clone in a subfolder, or the repo root itself) only HAL's own paths are,
+    so the builder can still work on the project around them.
+    """
+    cfg = cfg or {}
+    app = Path(app_dir) if app_dir else Path(__file__).resolve().parent.parent
+    own = [
+        app / "hal",
+        app / "tools",
+        app / "prompts",
+        app / "presets",
+        app / "stacks",
+        app / "workspaces",
+        app / "hal_app.py",
+    ]
+    for key in (
+        "auditor_md_path", "builder_md_path", "invariants_md_path",
+        "system_auditor_path", "system_builder_path", "system_chat_path",
+    ):
+        raw = str(cfg.get(key, "") or "").strip()
+        if raw:
+            own.append(Path(raw))
+    # When HAL lives inside the user's repo only HAL's own paths can be
+    # denied (the project around them is the builder's workplace); otherwise
+    # the whole install directory is off limits as well.
+    roots = [app, *own] if not _contains(app, repo) else list(own)
+    roots.append(pin_store_path(str(cfg.get("gate_pin_file", "") or "")))
+    return [root for root in roots if str(root)]
+
+
+def _contains(parent: Path, child: Path | str | None) -> bool:
+    """True when ``child`` exists and lies inside (or equals) ``parent``."""
+    if child is None or not str(child).strip():
+        return False
+    try:
+        parent_resolved = Path(parent).resolve(strict=False)
+        child_resolved = Path(child).resolve(strict=False)
+        child_resolved.relative_to(parent_resolved)
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def file_digest(path: Path) -> str:
@@ -54,28 +104,30 @@ class PinStore:
 
     path: Path
     pins: dict = field(default_factory=dict)
+    # Set by ``load``: a corrupt pin file is backed up and reported here, and
+    # the store loads empty, which makes every gate "unpinned" and therefore
+    # blocking instead of quietly trusting whatever is on disk.
+    errors: list = field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path) -> "PinStore":
         path = Path(path)
+        errors: list[str] = []
+        payload = load_json(path, {}, on_error=errors.append)
         pins: dict = {}
-        if path.is_file():
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                payload = {}
-            if isinstance(payload, dict):
-                pins = dict(payload.get("pins") or {})
-        return cls(path=path, pins=pins)
+        if isinstance(payload, dict):
+            pins = dict(payload.get("pins") or {})
+        return cls(path=path, pins=pins, errors=errors)
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        from .storage import atomic_write_json
+
         payload = {
             "version": 1,
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "pins": self.pins,
         }
-        self.path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        atomic_write_json(self.path, payload)
 
     def pin(self, paths: list[Path]) -> dict:
         """Record the current digests. Only an explicit human action should call this."""
@@ -103,12 +155,22 @@ class PinStore:
 
 
 def gate_targets(app_dir: Path, bench_path: str = "") -> list[Path]:
-    """The files a trustworthy pass depends on: the gate module and any external bench script."""
+    """The files a trustworthy pass depends on: the gate implementations, the
+    dispatcher that selects them, the standalone tools wrappers, and any
+    external bench script. Pinning only the bridge (as before) left
+    ``gate_modes.py``/``gate_registry.py`` — the code that decides pass/fail —
+    editable without tripping a pin."""
     app_dir = Path(app_dir)
     targets = [
+        app_dir / "hal" / "godot_gate_impl.py",
+        app_dir / "hal" / "cargo_gate_impl.py",
+        app_dir / "hal" / "crlf_guard_impl.py",
+        app_dir / "hal" / "gates.py",
+        app_dir / "hal" / "gate_modes.py",
+        app_dir / "hal" / "gate_registry.py",
         app_dir / "tools" / "godot_csharp_gate.py",
         app_dir / "tools" / "cargo_gate.py",
-        app_dir / "hal" / "gates.py",
+        app_dir / "tools" / "crlf_guard.py",
     ]
     bench = str(bench_path or "").strip()
     if bench:

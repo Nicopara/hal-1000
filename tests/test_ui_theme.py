@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 
 import hal_app as ec
 from hal.theme import build_stylesheet, rain_mode

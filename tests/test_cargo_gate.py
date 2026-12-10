@@ -10,11 +10,10 @@ from pathlib import Path
 
 import pytest
 
-import hal.engine as engine_mod
+import hal.cargo_gate_impl as cargo_gate
 import hal.gate_modes as gate_modes
 from hal.engine import Engine, EngineCallbacks
 from hal.gates import run_cargo_gate
-import cargo_gate  # the same module object hal.gates imported
 from hal.history import history_path, load_points
 
 
@@ -49,7 +48,7 @@ def _gate(repo: Path, **kw):
 
 
 def test_build_command_adds_bin_for_a_bare_name():
-    from cargo_gate import build_command
+    from hal.cargo_gate_impl import build_command
 
     command = build_command("cargo", "Cargo.toml", "hal_bench")
     assert command[1:4] == ["build", "--release", "--manifest-path"]
@@ -59,7 +58,7 @@ def test_build_command_adds_bin_for_a_bare_name():
 
 
 def test_bench_binary_resolution(tmp_path):
-    from cargo_gate import bench_binary
+    from hal.cargo_gate_impl import bench_binary
 
     repo = tmp_path
     assert bench_binary(repo, "hal_bench").name in ("hal_bench", "hal_bench.exe")
@@ -188,7 +187,7 @@ def test_phase_invariant_is_enforced(tmp_path, monkeypatch):
 
 def test_baseline_regression_blocks_an_otherwise_green_run(tmp_path, monkeypatch):
     repo = _repo(tmp_path)
-    payload = 'BENCH_OK_JSON:{"p50Ms": 9.0, "p99Ms": 20.0}'
+    payload = 'BENCH_OK_JSON:{"p50Ms": 9.0, "p99Ms": 20.0, "maxMs": 25.0}'
     monkeypatch.setattr(cargo_gate.subprocess, "run", lambda *a, **kw: _Proc(0, payload, ""))
     baseline = tmp_path / "baseline.json"
     baseline.write_text(

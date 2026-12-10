@@ -240,6 +240,25 @@ def test_switching_tabs_cross_fades_the_page_you_left(qapp):
         win.deleteLater()
 
 
+def test_switching_tabs_repeatedly_does_not_touch_deleted_ghosts(qapp, capsys):
+    win = _win(qapp)
+    try:
+        win.whimsy_level = "full"
+        win.show()
+        qapp.processEvents()
+        for step in range(6):
+            cur = win.tabs.currentIndex()
+            nxt = (cur + 1) % 4
+            win._capture_tab_ghost(cur)
+            win.tabs.setCurrentIndex(nxt)
+            # Let the first fade finish and delete its QLabel before wrapping >3 ghosts.
+            QTest.qWait(220 if step == 0 else 10)
+        assert len(win._tab_ghosts) <= 3
+        assert "RuntimeError" not in capsys.readouterr().err
+    finally:
+        win.deleteLater()
+
+
 def test_tab_motion_is_skipped_at_whimsy_off(qapp):
     win = _win(qapp)
     try:

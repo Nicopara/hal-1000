@@ -20,11 +20,15 @@ SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
 
 
 def finding_key(finding: dict) -> tuple[str, str, str]:
-    return (
-        str(finding.get("file") or ""),
-        str(finding.get("line") or finding.get("line_start") or ""),
-        str(finding.get("title") or "").strip().lower(),
-    )
+    """The single finding-identity rule (file, line, title).
+
+    ``chunking.dedupe_findings`` and ``compare_runs`` both use this shape;
+    ``pipeline.finding_id`` hashes severity+location+title on top of it.
+    """
+    file = str(finding.get("file") or "").strip().lower()
+    line = finding.get("line_start") or finding.get("line") or ""
+    title = " ".join(str(finding.get("title") or "").split()).lower()
+    return file, str(line), title
 
 
 def rubric_digest(rubric: str) -> str:
@@ -92,15 +96,16 @@ class RunStore:
         return self.base_dir / "audits" / (profile_slug or "profile")
 
     def write(self, run: dict) -> Path:
+        from .storage import atomic_write_json, atomic_write_text
+
         slug = str(run.get("profile", {}).get("slug") or "profile")
         run_id = str(run.get("id") or new_run_id())
         folder = self.folder(slug)
-        folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"{run_id}.json"
         payload = dict(run)
         payload["version"] = RUN_VERSION
-        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        path.with_suffix(".md").write_text(self._render_markdown(payload), encoding="utf-8")
+        atomic_write_json(path, payload)
+        atomic_write_text(path.with_suffix(".md"), self._render_markdown(payload))
         return path
 
     def list(self, profile_slug: str) -> list[dict]:

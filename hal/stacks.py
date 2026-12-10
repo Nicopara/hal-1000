@@ -12,6 +12,7 @@ inside the workspace.
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 from pathlib import Path
@@ -194,6 +195,55 @@ def stack_defaults(stack: dict) -> dict:
         if field.get("default"):
             cfg[field["key"]] = field["default"]
     return {key: value for key, value in cfg.items() if value not in ("", None)}
+
+
+def scanner_matches(rel_path: str, include: list[str], exclude: list[str]) -> bool:
+    """True when ``rel_path`` (posix, repo-relative) survives the stack scanner.
+
+    Patterns are matched with ``Path.match`` semantics so the same glob the
+    Setup tab displays is the glob collection enforces.
+    """
+    rel = rel_path.replace("\\", "/")
+    if include:
+        if not any(_glob_hit(rel, p.replace("\\", "/")) for p in include):
+            return False
+    for pattern in exclude:
+        if _glob_hit(rel, pattern.replace("\\", "/")):
+            return False
+    return True
+
+
+def _glob_hit(rel: str, pattern: str) -> bool:
+    """``fnmatch`` with ``**/`` treated as "any leading directories".
+
+    ``fnmatch`` already lets ``*`` cross ``/`` on POSIX targets here (we match
+    against the whole posix path), so ``**/*.cs`` works directly; the explicit
+    handling keeps ``Cargo.toml`` matching at the repo root and ``**/bin/**``
+    excluding anything under a ``bin`` directory on every platform.
+    """
+    if fnmatch.fnmatchcase(rel, pattern):
+        return True
+    if pattern.startswith("**/"):
+        suffix = pattern[3:]
+        if "/" not in suffix and fnmatch.fnmatchcase(rel.rsplit("/", 1)[-1], suffix):
+            return True
+        if suffix.endswith("/**") and ("/" + suffix[:-3] + "/") in ("/" + rel + "/"):
+            return True
+    if pattern.endswith("/**"):
+        head = pattern[:-3]
+        if fnmatch.fnmatchcase(rel, head) or rel.startswith(head.rstrip("/") + "/"):
+            return True
+    if "/" not in pattern:
+        return fnmatch.fnmatchcase(rel.rsplit("/", 1)[-1], pattern)
+    return False
+
+
+def stack_scanner_for_gate(stacks: dict[str, dict], gate_key: str) -> dict:
+    """The scanner of the stack that names this gate ({} when none does)."""
+    for stack in stacks.values():
+        if stack.get("gate") == gate_key:
+            return stack.get("scanner") or {}
+    return {}
 
 
 def stack_for_gate(stacks: dict[str, dict], gate_key: str) -> str:

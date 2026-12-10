@@ -32,9 +32,10 @@ DEFAULT_FIELDS = {
 }
 
 
-def slugify(text: str, fallback: str = "profile") -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", str(text or "").strip()).strip("-").lower()
-    return cleaned[:48] or fallback
+def slugify(text: str, fallback: str = "profile", limit: int = 48) -> str:
+    from .textutil import slugify as _slugify
+
+    return _slugify(text, fallback, limit)
 
 
 @dataclass
@@ -86,12 +87,9 @@ class ProfileStore:
         self.path = Path(path)
 
     def load(self) -> list[Profile]:
-        if not self.path.is_file():
-            return []
-        try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return []
+        from .storage import load_json
+
+        payload = load_json(self.path, [])
         if isinstance(payload, dict):
             payload = payload.get("profiles") or []
         profiles: list[Profile] = []
@@ -101,11 +99,9 @@ class ProfileStore:
         return profiles
 
     def save(self, profiles: list[Profile]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
-            json.dumps([profile.to_dict() for profile in profiles], indent=2) + "\n",
-            encoding="utf-8",
-        )
+        from .storage import atomic_write_json
+
+        atomic_write_json(self.path, [profile.to_dict() for profile in profiles])
 
     def upsert(self, profile: Profile) -> list[Profile]:
         profiles = self.load()

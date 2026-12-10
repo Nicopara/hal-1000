@@ -5,7 +5,6 @@ from pathlib import Path
 import hal.engine as engine_module
 from hal.cli import build_parser, main
 from hal.engine import Engine, EngineCallbacks
-from hal.providers import ProviderResult
 
 
 def _write_config(tmp_path: Path, **overrides) -> Path:

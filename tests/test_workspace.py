@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 
 import hal_app as ec
 from hal.workspace import Workspace

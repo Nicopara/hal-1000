@@ -1,4 +1,3 @@
-from pathlib import Path
 
 import hal_app as ec
 

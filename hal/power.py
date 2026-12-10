@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import shlex
 import subprocess
-from pathlib import Path
 
 from .proc import no_window_flags
 

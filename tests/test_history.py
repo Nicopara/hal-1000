@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import hal.engine as engine_mod
 import hal.gate_modes as gate_modes
 from hal.engine import Engine, EngineCallbacks
 from hal.history import GatePoint, append_point, history_path, load_points, render_trend_md, series

@@ -7,6 +7,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .storage import append_line, atomic_write_text, jsonl_keys
+
 
 @dataclass
 class LedgerEntry:
@@ -42,14 +44,14 @@ class Ledger:
         return rows
 
     def append(self, entry: LedgerEntry) -> bool:
-        """Append unless (task, commit) is already recorded. Returns True when written."""
-        rows = self.entries()
-        key = (entry.task, entry.commit)
-        if any((row.get("task"), row.get("commit")) == key for row in rows):
+        """Append unless (task, commit) is already recorded. Returns True when written.
+
+        Dedupe reads keys only (streamed, cached by mtime/size), so a long
+        grind does not rescan the whole ledger per task.
+        """
+        if (entry.task, entry.commit) in jsonl_keys(self.path, ("task", "commit")):
             return False
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(asdict(entry), ensure_ascii=False) + "\n")
+        append_line(self.path, json.dumps(asdict(entry), ensure_ascii=False))
         return True
 
     def render_markdown(self, trend_md: str = "") -> str:
@@ -75,9 +77,8 @@ class Ledger:
         return "\n".join(lines) + "\n"
 
     def sync_markdown(self, trend_md: str = "") -> Path:
-        self.markdown_path.parent.mkdir(parents=True, exist_ok=True)
         body = self.render_markdown(trend_md=trend_md)
         if trend_md.strip():
             body += "\n" + trend_md.strip() + "\n"
-        self.markdown_path.write_text(body, encoding="utf-8")
+        atomic_write_text(self.markdown_path, body)
         return self.markdown_path

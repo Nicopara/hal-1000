@@ -9,7 +9,7 @@ from pathlib import Path
 import hal_app as ec
 from hal.acp import sandboxed_builder_policy
 from hal.engine import Engine, EngineCallbacks
-from hal.integrity import PinStore, describe_targets, gate_targets, pin_store_path
+from hal.integrity import PinStore, gate_targets, pin_store_path
 
 
 def _engine(tmp_path: Path, **cfg) -> tuple[Engine, list[tuple[str, str]]]:
@@ -158,7 +158,7 @@ def test_setup_exposes_trust_controls(qapp, monkeypatch, tmp_path):
         assert win.chk_deny_shell.isChecked() is True
         assert win.chk_gate_pin.isChecked() is True
 
-        Path(__file__).write_text  # untouched; simulate drift instead
+        # Simulate drift without modifying this test file on disk.
         monkeypatch.setattr(win, "_gate_targets", lambda: [tmp_path / "missing.py"])
         win.refresh_gate_pin_label()
         assert "drifted" in win.lbl_gate_pin.text()

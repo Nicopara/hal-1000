@@ -23,8 +23,9 @@ EVIDENCE_SUBDIR = Path("Documentation") / "audit" / "captures"
 
 
 def _slug(text: str, limit: int = 40) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", str(text or "").strip()).strip("-")
-    return (cleaned[:limit] or "frame").lower()
+    from .textutil import slugify
+
+    return slugify(text, fallback="frame", limit=limit)
 
 
 def repo_meta(repo: Path) -> dict:
@@ -120,7 +121,9 @@ class CaptureStore:
             path = self.base_dir / f"{stamp}-{_slug(payload.get('task') or 'frame')}-{counter}.png"
         path.write_bytes(png_bytes)
         capture = Capture(path=path, meta=payload)
-        capture.sidecar.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        from .storage import atomic_write_json
+
+        atomic_write_json(capture.sidecar, payload)
         self.prune()
         return capture
 
@@ -177,7 +180,9 @@ class CaptureStore:
         meta = dict(capture.meta)
         meta["promoted_from"] = str(capture.path)
         meta["promoted_at"] = datetime.now(timezone.utc).isoformat()
-        target.with_suffix(".json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        from .storage import atomic_write_json
+
+        atomic_write_json(target.with_suffix(".json"), meta)
         return target
 
 

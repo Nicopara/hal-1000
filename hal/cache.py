@@ -1,8 +1,10 @@
 """Content-addressed per-file audit cache (no Qt).
 
 Lives beside the app, never inside the audited repo: writing there would dirty the git tree the
-pre-flight depends on. The key is the file's content hash plus a salt of auditor rubric + model,
-so a rubric or model change invalidates everything at once.
+pre-flight depends on. The key is the file's content hash plus a salt over everything that
+changes what the auditor would say — rubric, invariants, system prompt, intent, model,
+transport/command, stripping version and stack scanner. Changing any of them invalidates the
+cache at once instead of quietly reusing findings computed under different rules.
 """
 
 from __future__ import annotations
@@ -11,15 +13,39 @@ import hashlib
 import json
 from pathlib import Path
 
-CACHE_VERSION = 1
+from .storage import atomic_write_json, load_json
+
+CACHE_VERSION = 2
 
 
 def file_digest(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def identity_salt(rubric: str, model: str) -> str:
-    return hashlib.sha256(f"v{CACHE_VERSION}\n{rubric}\n{model}".encode("utf-8")).hexdigest()
+def identity_salt(
+    rubric: str,
+    model: str,
+    invariants: str = "",
+    system_prompt: str = "",
+    intent: str = "",
+    transport: str = "",
+    command: str = "",
+    stripping_version: int | str = 0,
+    scanner: str = "",
+) -> str:
+    parts = [
+        f"v{CACHE_VERSION}",
+        f"rubric={rubric or ''}",
+        f"model={model or ''}",
+        f"invariants={invariants or ''}",
+        f"system={system_prompt or ''}",
+        f"intent={intent or ''}",
+        f"transport={transport or ''}",
+        f"command={command or ''}",
+        f"stripping={stripping_version}",
+        f"scanner={scanner or ''}",
+    ]
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 
 
 class AuditCache:
@@ -36,21 +62,13 @@ class AuditCache:
     def get(self, rel: str, digest: str) -> list[dict] | None:
         if not self.enabled:
             return None
-        path = self._path(rel, digest)
-        if not path.is_file():
-            return None
-        try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            return None
+        payload = load_json(self._path(rel, digest), None)
         return payload if isinstance(payload, list) else None
 
     def put(self, rel: str, digest: str, findings: list[dict]) -> None:
         if not self.enabled:
             return
         try:
-            self._path(rel, digest).write_text(
-                json.dumps(findings, indent=2), encoding="utf-8"
-            )
+            atomic_write_json(self._path(rel, digest), findings)
         except OSError:
             pass

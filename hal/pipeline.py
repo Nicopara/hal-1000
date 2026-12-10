@@ -96,8 +96,9 @@ def latest_run(workspace_root: Path | str) -> RunPaths | None:
 
 # -- intent --------------------------------------------------------------------
 def write_intent(run: RunPaths, text: str) -> Path:
-    run.root.mkdir(parents=True, exist_ok=True)
-    run.intent.write_text((text or "").strip() + "\n", encoding="utf-8")
+    from .storage import atomic_write_text
+
+    atomic_write_text(run.intent, (text or "").strip() + "\n")
     return run.intent
 
 
@@ -133,6 +134,8 @@ def parse_findings(reply: str, repo: Path | None = None) -> tuple[list[dict], di
 
 
 def write_findings(run: RunPaths, findings: list[dict], meta: dict | None = None) -> tuple[Path, Path]:
+    from .storage import atomic_write_json, atomic_write_text
+
     run.root.mkdir(parents=True, exist_ok=True)
     payload = {
         "stamp": run.stamp,
@@ -141,8 +144,8 @@ def write_findings(run: RunPaths, findings: list[dict], meta: dict | None = None
         "meta": dict(meta or {}),
         "findings": findings,
     }
-    run.findings_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    run.findings_md.write_text(render_findings_md(payload), encoding="utf-8")
+    atomic_write_json(run.findings_json, payload)
+    atomic_write_text(run.findings_md, render_findings_md(payload))
     return run.findings_json, run.findings_md
 
 
@@ -357,10 +360,12 @@ def write_plan(run: RunPaths, reply: str, notes: str = "") -> tuple[Path, Path, 
     if deps:
         # A plan that cannot be parsed must not become a queue the loop silently starts.
         raise ValueError("; ".join(deps))
+    from .storage import atomic_write_json, atomic_write_text
+
     run.root.mkdir(parents=True, exist_ok=True)
-    run.plan_md.write_text(render_plan_md(run, tranches, notes), encoding="utf-8")
+    atomic_write_text(run.plan_md, render_plan_md(run, tranches, notes))
     tasks = plan_queue(tranches)
-    run.queue_json.write_text(json.dumps(tasks, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(run.queue_json, tasks)
     return run.plan_md, run.queue_json, tasks
 
 

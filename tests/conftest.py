@@ -9,6 +9,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import pytest  # noqa: E402
+from PySide6.QtCore import QEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 
@@ -36,3 +37,16 @@ def isolated_app_state(tmp_path, monkeypatch):
     # Profiles, run artifacts and captures also live beside the app.
     monkeypatch.setattr(ec, "APP_DIR", tmp_path)
     yield config
+    # CompanionApp spawns parentless top-level widgets (menus, frames, whimsy
+    # buttons) that outlive the window a test deleteLater()s; without flushing
+    # deferred deletions they accumulate across tests and every later window
+    # construction gets slower (measured: 0.1s growing past 7s per test).
+    app = QApplication.instance()
+    if app is not None:
+        for widget in list(app.topLevelWidgets()):
+            try:
+                widget.deleteLater()
+            except RuntimeError:
+                pass  # already destroyed by the test's own teardown
+        app.sendPostedEvents(None, QEvent.DeferredDelete)
+        app.processEvents()

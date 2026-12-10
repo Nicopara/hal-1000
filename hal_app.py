@@ -2336,12 +2336,18 @@ class BurstOverlay(QWidget):
 class RevealText:
     """Reveal text letter by letter into a setter; any interaction finishes it instantly."""
 
-    def __init__(self, setter: Callable[[str], None], interval_ms: int = 16, chars_per_tick: int = 4):
+    def __init__(
+        self,
+        setter: Callable[[str], None],
+        interval_ms: int = 16,
+        chars_per_tick: int = 4,
+        parent: QWidget | None = None,
+    ):
         self._setter = setter
         self._chars = max(1, int(chars_per_tick))
         self._text = ""
         self._index = 0
-        self._timer = QTimer()
+        self._timer = QTimer(parent)
         self._timer.setInterval(int(interval_ms))
         self._timer.timeout.connect(self._tick)
 
@@ -2350,15 +2356,24 @@ class RevealText:
         self._text = str(text or "")
         self._index = 0
         if not self._text:
-            self._setter("")
+            try:
+                self._setter("")
+            except RuntimeError:
+                pass
             return
-        self._setter("")
+        try:
+            self._setter("")
+        except RuntimeError:
+            return
         self._timer.start()
 
     def finish(self) -> None:
         self._timer.stop()
         if self._text:
-            self._setter(self._text)
+            try:
+                self._setter(self._text)
+            except RuntimeError:
+                return
             self._index = len(self._text)
 
     def is_running(self) -> bool:
@@ -2366,7 +2381,11 @@ class RevealText:
 
     def _tick(self) -> None:
         self._index = min(len(self._text), self._index + self._chars)
-        self._setter(self._text[: self._index])
+        try:
+            self._setter(self._text[: self._index])
+        except RuntimeError:
+            self._timer.stop()
+            return
         if self._index >= len(self._text):
             self._timer.stop()
 
@@ -3400,8 +3419,8 @@ class CompanionApp(QMainWindow):
         self._tab_effects: dict = {}
         self._benchmark_active = False
         self.tabs.currentChanged.connect(self.on_tab_changed)
-        self._answer_reveal = RevealText(self.answer_pane.setPlainText)
-        self._banner_reveal = RevealText(self.lbl_banner.setText, chars_per_tick=3)
+        self._answer_reveal = RevealText(self.answer_pane.setPlainText, parent=self)
+        self._banner_reveal = RevealText(self.lbl_banner.setText, chars_per_tick=3, parent=self)
         self.refresh_queue_ui()
         self.refresh_profiles()
         self.refresh_gate_pin_label()
@@ -3587,8 +3606,13 @@ class CompanionApp(QMainWindow):
         fade.setEndValue(0.0)
         fade.setEasingCurve(QEasingCurve.InCubic)
         def cleanup() -> None:
-            label.hide()
-            label.deleteLater()
+            if label in self._tab_ghosts:
+                self._tab_ghosts.remove(label)
+            try:
+                label.hide()
+                label.deleteLater()
+            except RuntimeError:
+                pass
 
         fade.finished.connect(cleanup)
         fade.start(QAbstractAnimation.DeleteWhenStopped)
@@ -3597,8 +3621,11 @@ class CompanionApp(QMainWindow):
         # more than three, and let the oldest go.
         while len(self._tab_ghosts) > 3:
             stale = self._tab_ghosts.pop(0)
-            stale.hide()
-            stale.deleteLater()
+            try:
+                stale.hide()
+                stale.deleteLater()
+            except RuntimeError:
+                pass
 
     def _reveal_enabled(self, kind: str) -> bool:
         """Reveal is a whimsy effect: never while a run is active, never at whimsy 'off'."""
@@ -3685,12 +3712,59 @@ class CompanionApp(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def _stop_all_workers(self, timeout_ms: int = 5000) -> None:
+        self._chat_stop = True
+        self._three_step_stop = True
+        jobs: list = []
+        seen: set[int] = set()
+        for obj in [self, *self._contexts.values()]:
+            for attr in (
+                "worker",
+                "chat_worker",
+                "three_step_worker",
+                "probe_worker",
+                "plan_worker",
+                "spec_wizard",
+                "rewrite_worker",
+            ):
+                job = getattr(obj, attr, None)
+                if job is not None and id(job) not in seen:
+                    seen.add(id(job))
+                    jobs.append(job)
+        for job in jobs:
+            if getattr(job, "isRunning", lambda: False)():
+                stop = getattr(job, "request_stop", None)
+                if callable(stop):
+                    stop()
+        self._close_all_chat_sessions()
+        for job in jobs:
+            if getattr(job, "isRunning", lambda: False)():
+                wait = getattr(job, "wait", None)
+                if callable(wait):
+                    wait(timeout_ms)
+
+    def _stop_main_worker(self) -> None:
+        self._stop_all_workers()
+
+    def _close_all_chat_sessions(self) -> None:
+        seen: set[int] = set()
+        sessions: list = [self.chat_session] + [ctx.chat_session for ctx in self._contexts.values()]
+        for session in sessions:
+            if session is None or id(session) in seen:
+                continue
+            seen.add(id(session))
+            try:
+                session.close()
+            except Exception:
+                pass
+
     def _quit_app(self) -> None:
         if self.worker is not None and self.worker.isRunning():
             confirmed = QMessageBox.question(self, "Run active", "A run is active. Quit anyway?")
             if confirmed != QMessageBox.Yes:
                 return
-            self.worker.request_stop()
+        self._stop_main_worker()
+        self._close_all_chat_sessions()
         self._quitting = True
         app = QApplication.instance()
         if app is not None:
@@ -3907,6 +3981,7 @@ class CompanionApp(QMainWindow):
             event.ignore()
             self.play_dither_out()
             return
+        self._stop_all_workers()
         event.accept()
 
     def resizeEvent(self, event) -> None:
@@ -3942,14 +4017,11 @@ class CompanionApp(QMainWindow):
 
     def _migrate_config(self, cfg: dict) -> dict:
         """Accept state written before the rename: old gate key, old prompt filenames."""
-        if str(cfg.get("gate_mode", "")) in ("godot_csharp", "godot_csharp"):
+        if str(cfg.get("gate_mode", "")) == "godot_csharp":
             cfg["gate_mode"] = "godot_csharp"
         renamed = {
             "auditor_godot_refuter.md": "auditor_refuter.md",
-            "auditor_godot_refuter.md": "auditor_refuter.md",
             "builder_godot_contract.md": "builder_contract.md",
-            "builder_godot_contract.md": "builder_contract.md",
-            "invariants_godot.md": "invariants.md",
             "invariants_godot.md": "invariants.md",
         }
         for key in ("auditor_md_path", "builder_md_path", "invariants_md_path"):
@@ -5382,6 +5454,8 @@ class CompanionApp(QMainWindow):
         if rubric_path.is_file():
             rubric = rubric_path.read_text(encoding="utf-8", errors="replace")
         if self.chat_session is None or self.chat_thread is None or self.chat_thread.repo != repo:
+            if self.chat_session is not None:
+                self.chat_session.close()  # repo switched: don't orphan the old ACP process
             self.chat_thread = ChatThread(
                 repo,
                 rubric_md=rubric,
@@ -5596,6 +5670,8 @@ class CompanionApp(QMainWindow):
 
     def _quit_after_dither(self) -> None:
         self._dither_ghost = None
+        self._stop_main_worker()
+        self._close_all_chat_sessions()
         app = QApplication.instance()
         if app is not None:
             app.quit()
@@ -6013,19 +6089,25 @@ class CompanionApp(QMainWindow):
             self._warm_order.remove(key)
         self._warm_order.append(key)
         while len(self._warm_order) > 3:
-            oldest = self._warm_order[0]
-            ctx = self._contexts.get(oldest)
-            if ctx is None or ctx.key == self.ctx.key or ctx.busy():
-                break
-            self._warm_order.pop(0)
-            session = ctx.chat_session
+            victim = None
+            for key in self._warm_order:
+                if key == self.ctx.key:
+                    continue
+                cand = self._contexts.get(key)
+                if cand is not None and not cand.busy():
+                    victim = cand
+                    break
+            if victim is None:
+                break  # every warm context is busy; eviction retries on the next switch
+            self._warm_order.remove(victim.key)
+            session = victim.chat_session
             if session is not None:
                 try:
                     session.close()
                 except Exception:
                     pass
-            ctx.chat_session = None
-            ctx.chat_thread = None
+            victim.chat_session = None
+            victim.chat_thread = None
 
     def _pause_hidden_workspaces(self) -> None:
         for key, ctx in self._contexts.items():
@@ -8045,18 +8127,12 @@ class CompanionApp(QMainWindow):
         self.start_worker("grind", tasks_override=[task])
 
     def _dirty_files(self) -> list[str]:
+        from hal.gitutil import changed_files
+
         repo = Path(str(self.cfg.get("repo_path", "") or ""))
         if not repo.is_dir():
             return []
-        proc = subprocess.run(
-            [resolve_bin("git"), "status", "--porcelain"],
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            check=False,
-            creationflags=no_window_flags(),
-        )
-        return [line[3:].strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        return changed_files(repo)
 
     def _grind_preview_text(self, tasks: list[dict]) -> str:
         files: list[str] = []

@@ -1,4 +1,3 @@
-from pathlib import Path
 
 from hal.cache import AuditCache, file_digest, identity_salt
 

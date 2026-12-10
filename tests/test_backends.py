@@ -2,7 +2,6 @@ import os
 import sys
 from pathlib import Path
 
-import pytest
 
 from hal import backends
 from hal.backends import (

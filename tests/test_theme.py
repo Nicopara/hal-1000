@@ -61,7 +61,6 @@ def test_hybrid_keeps_aero_chrome_but_green_rain():
 
 
 def test_stylesheet_scales_every_pixel_value():
-    import re
 
     base = build_stylesheet("aero")
     scaled = build_stylesheet("aero", 1.5)

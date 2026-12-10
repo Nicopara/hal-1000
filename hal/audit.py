@@ -3,7 +3,14 @@ import re
 import subprocess
 from pathlib import Path
 
-CODE_EXTS = (".gd", ".cs", ".rs", ".cpp", ".hpp", ".h", ".glsl")
+from .proc import no_window_flags, resolve_bin
+
+CODE_EXTS = (".gd", ".cs", ".rs", ".cpp", ".hpp", ".h", ".glsl", ".py", ".ts", ".js", ".tsx", ".jsx", ".go", ".java")
+
+# Bump whenever comment stripping or static pre-gate behaviour changes: the
+# audit cache salt includes it, so stale findings computed under older
+# stripping rules are never reused.
+STRIPPING_VERSION = 2
 
 
 GD_TOKEN_RE = re.compile(
@@ -12,89 +19,6 @@ GD_TOKEN_RE = re.compile(
 C_STYLE_TOKEN_RE = re.compile(
     r'(@"(?:""|[^"])*"|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')|(//[^\n]*|/\*[\s\S]*?\*/)'
 )
-
-DARK_STYLE = """
-QMainWindow, QWidget {
-    background-color: #111318;
-    color: #e2e8f0;
-    font-family: "Segoe UI", "Inter", system-ui, sans-serif;
-    font-size: 12px;
-}
-QTabWidget::pane {
-    border: 1px solid #262b36;
-    background: #151922;
-    border-radius: 6px;
-}
-QTabBar::tab {
-    background: #181c26;
-    color: #94a3b8;
-    padding: 7px 14px;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
-    margin-right: 3px;
-}
-QTabBar::tab:selected {
-    background: #232938;
-    color: #f8fafc;
-    font-weight: 600;
-}
-QFrame#MetricCard {
-    background-color: #1a1f2b;
-    border: 1px solid #283042;
-    border-radius: 8px;
-}
-QLineEdit, QListWidget, QPlainTextEdit, QComboBox, QSpinBox {
-    background-color: #0d1016;
-    border: 1px solid #283042;
-    border-radius: 6px;
-    padding: 5px;
-    color: #e2e8f0;
-}
-QListWidget::item {
-    padding: 7px;
-    border-bottom: 1px solid #1e2432;
-}
-QListWidget::item:selected {
-    background-color: #263147;
-    color: #ffffff;
-}
-QPushButton {
-    background-color: #232a3b;
-    border: 1px solid #333e57;
-    border-radius: 6px;
-    padding: 6px 12px;
-    color: #e2e8f0;
-    font-weight: 600;
-}
-QPushButton:hover {
-    background-color: #2e3850;
-}
-QPushButton:disabled {
-    background-color: #171b24;
-    color: #556075;
-}
-QPushButton#PrimaryBtn {
-    background-color: #2563eb;
-    border-color: #3b82f6;
-    color: #ffffff;
-}
-QPushButton#PrimaryBtn:hover {
-    background-color: #1d4ed8;
-}
-QPushButton#DangerBtn {
-    background-color: #991b1b;
-    border-color: #dc2626;
-    color: #ffffff;
-}
-QPushButton#DangerBtn:hover {
-    background-color: #b91c1c;
-}
-QSplitter::handle {
-    background-color: #262b36;
-    width: 4px;
-}
-"""
-
 
 TOOL_POLICY_PREAMBLE = (
     "TOOL POLICY (non-negotiable):"
@@ -211,14 +135,19 @@ def slice_changed_functions(repo: Path, rel_path: str, stripped_code: str, ext: 
     if len(lines) <= 200 or ext not in (".gd", ".cs"):
         return number_lines(stripped_code)
 
-    diff = subprocess.run(
-        [resolve_bin("git"), "diff", "HEAD", "-U0", "--", rel_path],
-        cwd=str(repo),
-        capture_output=True,
-        text=True,
-        check=False,
-        creationflags=no_window_flags(),
-    ).stdout
+    try:
+        diff = subprocess.run(
+            [resolve_bin("git"), "diff", "HEAD", "-U0", "--", rel_path],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+            creationflags=no_window_flags(),
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        # Diff slicing is an optimization: without a usable diff, send the whole file.
+        return number_lines(stripped_code)
 
     changed_lines = set()
     for m in re.finditer(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", diff):

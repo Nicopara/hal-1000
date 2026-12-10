@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_MAX_BYTES = 200_000
@@ -68,19 +68,14 @@ def plan_chunks(
     return chunks
 
 
-def finding_key(task: dict) -> tuple[str, int, str]:
-    file = str(task.get("file") or "").strip().lower()
-    line = task.get("line_start") or 0
-    try:
-        line = int(line)
-    except (TypeError, ValueError):
-        line = 0
-    title = " ".join(str(task.get("title") or "").split()).lower()
-    return file, line, title
+def finding_key(task: dict) -> tuple[str, str, str]:
+    from .runs import finding_key as _finding_key
+
+    return _finding_key(task)
 
 
 def dedupe_findings(tasks: list[dict]) -> list[dict]:
-    seen: set[tuple[str, int, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
     unique: list[dict] = []
     for task in tasks:
         key = finding_key(task)

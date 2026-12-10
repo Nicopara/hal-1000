@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import hal.engine as engine_mod
 from hal.engine import Engine, EngineCallbacks
 from hal.gate_registry import DEFAULT_GATE, GateSpec, gate_spec, gates, register
 from hal.presets import (

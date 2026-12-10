@@ -2,7 +2,6 @@ from pathlib import Path
 
 from hal.chunking import (
     AuditCoverage,
-    Chunk,
     dedupe_findings,
     finding_key,
     package_key,

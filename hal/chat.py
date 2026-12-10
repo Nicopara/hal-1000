@@ -17,9 +17,38 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from .acp import AcpError, AcpSession, readonly_policy
+from .acp import AcpError, AcpSession, make_readonly_policy
 from .backends import Backend, resolve_chat_backend
+from .gitutil import git_result, git_text
 from .providers import ProviderResult
+from .storage import atomic_write_json, atomic_write_text
+
+MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
+
+
+def _parse_porcelain_z(text: str) -> list[tuple[str, str]]:
+    """Parse ``git status --porcelain -z`` output.
+
+    Records are NUL-terminated ``XY <path>``; rename/copy records carry a
+    second NUL-terminated field holding the *source* path, which a naive
+    split misreads as its own entry. Destination is what matters here.
+    """
+    entries: list[tuple[str, str]] = []
+    tokens = [token for token in (text or "").split("\0")]
+    index = 0
+    while index < len(tokens):
+        entry = tokens[index]
+        index += 1
+        if len(entry) < 4:
+            continue
+        state, relative = entry[:2], entry[3:]
+        if not relative:
+            continue
+        if "R" in state or "C" in state:
+            # Next token is the source path; consume and discard it.
+            index += 1
+        entries.append((state, relative))
+    return entries
 
 DEFAULT_MAX_TURNS = 40
 CHARS_PER_TOKEN = 4
@@ -203,9 +232,8 @@ class ChatThread:
     def save_transcript(self) -> Path | None:
         if not self.transcript_dir or not self.messages:
             return None
-        self.transcript_dir.mkdir(parents=True, exist_ok=True)
         path = self.transcript_dir / f"chat-{self.stamp}.md"
-        path.write_text(self.transcript_markdown(), encoding="utf-8")
+        atomic_write_text(path, self.transcript_markdown())
         return path
 
     # -- safety ------------------------------------------------------------
@@ -220,35 +248,31 @@ class ChatThread:
         ``git status`` alone reports an untracked file as ``?? path`` no matter what is written
         into it, which is exactly how a read-only agent could smuggle content past the check.
         """
-        import subprocess
-
-        from .proc import no_window_flags, resolve_bin
-
-        try:
-            proc = subprocess.run(
-                [resolve_bin("git"), "status", "--porcelain", "-z"],
-                cwd=str(self.repo),
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=20,
-                creationflags=no_window_flags(),
-            )
-        except (OSError, subprocess.SubprocessError):
+        proc = git_result(self.repo, "status", "--porcelain", "-z", timeout=20)
+        if proc.returncode != 0:
+            if not getattr(self, "_tree_check_warned", False) and not git_text(
+                self.repo, "rev-parse", "--git-dir", timeout=20
+            ):
+                self._tree_check_warned = True
+                self.log("warn", f"tree verdict unavailable: {self.repo} is not answerable by git")
+            return {}
+        raw = proc.stdout or ""
+        if not raw:
             return {}
         snapshot: dict[str, str] = {}
-        for entry in (proc.stdout or "").split("\0"):
-            entry = entry.strip()
-            if not entry or len(entry) < 4:
-                continue
-            state, relative = entry[:2], entry[3:]
-            if not relative:
-                continue
+        for state, relative in _parse_porcelain_z(raw):
             digest = ""
             candidate = self.repo / relative
             try:
                 if candidate.is_file():
-                    digest = hashlib.sha256(candidate.read_bytes()).hexdigest()[:16]
+                    try:
+                        size = candidate.stat().st_size
+                    except OSError:
+                        size = 0
+                    if size > MAX_SNAPSHOT_BYTES:
+                        digest = f"oversize:{size}"
+                    else:
+                        digest = hashlib.sha256(candidate.read_bytes()).hexdigest()[:16]
             except OSError:
                 digest = "unreadable"
             snapshot[relative] = f"{state}:{digest}"
@@ -347,18 +371,30 @@ class ChatSession:
         return list(self.ensure_backend().command)
 
     def start(self) -> None:
-        if self.provider != "acp" or self.session is not None:
+        if self.provider != "acp":
             return
+        if self.session is not None:
+            if self.session.alive():
+                return
+            self.log("warn", "chat agent process died; restarting the session")
+            self.session.close()
+            self.session = None
         from .acp import AcpSession as _AcpSession
+        from .integrity import protected_roots
+        from .proc import passthrough_from_config, provider_env
 
         backend = self.ensure_backend()
+        allowed_roots = [Path(p) for p in (self.cfg.get("chat_read_roots") or [])] if isinstance(self.cfg.get("chat_read_roots"), (list, tuple)) else []
         session = _AcpSession(
             backend.command,
             self.repo,
             timeout=float(self.cfg.get("chat_stall_seconds", 600) or 600),
             log=self.log,
             should_stop=self.should_stop,
-            policy=readonly_policy,
+            policy=make_readonly_policy(
+                self.repo, allowed_roots, protected_roots(self.cfg, repo=self.repo)
+            ),
+            env=provider_env(passthrough=passthrough_from_config(self.cfg)),
         )
         try:
             session.start()
@@ -489,6 +525,14 @@ class ChatSession:
                 )
         except AcpError as exc:
             self.last_error = str(exc)
+            # A failed turn may still have written before dying: the tree
+            # verdict runs on the error path too, never just on success.
+            violation = self.thread.tree_verdict(before, bool(active_run and active_run()))
+            if violation:
+                self.log("refuse", f"I'm afraid I can't do that. {violation}")
+                self.last_error = violation
+                self.close()
+                return ChatReply(text="", error=violation, duration_s=time.time() - started)
             return ChatReply(text="", error=str(exc), duration_s=time.time() - started)
 
         violation = self.thread.tree_verdict(before, bool(active_run and active_run()))
@@ -717,12 +761,10 @@ def promote_to_rubric(
     old = target.read_text(encoding="utf-8") if target.is_file() else ""
     if old.strip():
         history_dir = Path(history_dir)
-        history_dir.mkdir(parents=True, exist_ok=True)
-        (history_dir / f"{target.stem}-{stamp}{target.suffix}").write_text(old, encoding="utf-8")
+        atomic_write_text(history_dir / f"{target.stem}-{stamp}{target.suffix}", old)
     body = text.strip()
     new = f"{old.rstrip()}\n\n{body}\n" if append and old.strip() else f"{body}\n"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(new, encoding="utf-8")
+    atomic_write_text(target, new)
     return old, new
 
 

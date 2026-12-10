@@ -14,6 +14,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .storage import append_line, jsonl_keys
+
 HISTORY_DIRNAME = "audits"
 HISTORY_FILENAME = "gate-history.jsonl"
 
@@ -71,13 +73,9 @@ def load_points(path: Path | str, limit: int = 0) -> list[dict]:
 def append_point(path: Path | str, point: GatePoint) -> bool:
     """Append unless this attempt (same `arm`) is already booked. Returns True when written."""
     path = Path(path)
-    record = asdict(point)
-    if point.arm:
-        if any(row.get("arm") == point.arm for row in load_points(path)):
-            return False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    if point.arm and (point.arm,) in jsonl_keys(path, ("arm",)):
+        return False
+    append_line(path, json.dumps(asdict(point), ensure_ascii=False))
     return True
 
 
