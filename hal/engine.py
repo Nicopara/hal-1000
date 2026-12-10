@@ -39,6 +39,22 @@ from .sandbox import SandboxError, WorktreeSandbox, prune_stale
 
 HAL_REFUSAL = "I'm afraid I can't do that."
 
+# A pasted stack trace rides in the run's INTENT.md; the prompt gets the head plus a pointer so the
+# payload stays prefix-cache friendly instead of shifting on every paragraph.
+INTENT_INLINE_CHARS = 1200
+NL = chr(10)
+
+
+def inline_intent(text: str, limit: int = INTENT_INLINE_CHARS) -> tuple[str, bool]:
+    """(what goes into the prompt, whether the rest stayed in INTENT.md)."""
+    body = (text or "").strip()
+    if len(body) <= limit:
+        return body, False
+    head = body[:limit].rstrip()
+    if NL in head:
+        head = head[: head.rfind(NL)].rstrip()
+    return head, True
+
 
 @dataclass
 class EngineCallbacks:
@@ -217,6 +233,17 @@ class Engine:
         inv_md = self.md_specs.get("invariants_md", "").strip()
         if inv_md:
             chunks.append(f"=== TRUSTED HUMAN INVARIANTS ===\n{inv_md}")
+        # After the invariants and before the files: one per run, so it must not sit in the cached
+        # prefix, and the auditor has to read it before it reads a line of code.
+        intent_head, intent_cut = inline_intent(str(self.cfg.get("intent", "") or ""))
+        if intent_head:
+            chunk = "=== INTENT (what to look for) ===" + NL + intent_head
+            if intent_cut:
+                chunk += (
+                    NL + "[the rest of the intent is longer than this prompt allows: "
+                    "it is saved in INTENT.md in the run folder - read it there]"
+                )
+            chunks.append(chunk)
 
         for rel in sorted(rel_files):
             fp = repo / rel

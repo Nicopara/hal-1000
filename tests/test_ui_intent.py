@@ -113,6 +113,45 @@ def test_history_lists_runs_with_their_result(qapp):
         win.deleteLater()
 
 
+def test_no_scope_means_the_repo_root_and_the_receipt_says_so(qapp):
+    win = _win(qapp)
+    started: list = []
+    try:
+        def fake_start(mode, tasks_override=None, folders_override=None):
+            started.append((mode, folders_override))
+            win._audit_run = new_run(win.ws.root, stamp="20260102-000000")
+
+        win.start_worker = fake_start
+        win.cfg["intent_scope"] = ""
+        win.ed_intent.setPlainText("look for churn")
+        win.on_send_intent()
+        assert started == [("audit", ".")]  # the root is the only pointer, never the saved folders
+        receipt = win.lbl_intent_receipt.text()
+        assert "sent -> audit 20260102-000000" in receipt and "running" in receipt
+        assert "repo root" in receipt
+    finally:
+        win.deleteLater()
+
+
+def test_clicking_history_reads_the_run_back_in_the_detail_pane(qapp):
+    win = _win(qapp)
+    try:
+        run = new_run(win.ws.root, stamp="20260103-000000")
+        write_intent(run, "find the churn")
+        write_findings(run, [dict(FINDING)], {})
+        run.plan_md.write_text("# plan" + chr(10) + "- tranche 1: bound the allocator" + chr(10), encoding="utf-8")
+        win.refresh_intent_history()
+        win.intent_history.itemClicked.emit(win.intent_history.item(0))
+        text = win.intent_detail.toPlainText()
+        assert "RUN 20260103-000000" in text
+        assert "find the churn" in text
+        assert "FINDINGS" in text and "allocates" in text
+        assert "bound the allocator" in text
+        assert "plan ready" in win.lbl_intent_receipt.text()
+    finally:
+        win.deleteLater()
+
+
 def test_the_theme_switcher_lives_in_the_top_bar_and_applies(qapp):
     win = _win(qapp)
     try:

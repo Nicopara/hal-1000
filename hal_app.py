@@ -4841,7 +4841,14 @@ class CompanionApp(QMainWindow):
         history_head = QLabel("HISTORY - what was sent, and what came back")
         history_head.setStyleSheet("color:#64748b; font-weight:700; font-size:10px;")
         history_layout.addWidget(history_head)
+        self.intent_detail = QPlainTextEdit()
+        self.intent_detail.setObjectName("IntentDetail")
+        self.intent_detail.setReadOnly(True)
+        self.intent_detail.setFont(QFont("Consolas", 9))
+        self.intent_detail.setPlaceholderText("Click a run: what was sent, what came back.")
         history_layout.addWidget(self.intent_history, 1)
+        history_layout.addSpacing(2)
+        history_layout.addWidget(self.intent_detail, 1)
         body_row.addWidget(history_host, 1)
 
         composer_host = QWidget()
@@ -4870,6 +4877,11 @@ class CompanionApp(QMainWindow):
         self.btn_audit.clicked.connect(self.on_send_intent)
         intent_row.addWidget(self.btn_audit)
         composer_layout.addLayout(intent_row)
+        self.lbl_intent_receipt = QLabel("")
+        self.lbl_intent_receipt.setObjectName("IntentReceipt")
+        self.lbl_intent_receipt.setWordWrap(True)
+        self.lbl_intent_receipt.setStyleSheet("color:#94a3b8; font-size:10px;")
+        composer_layout.addWidget(self.lbl_intent_receipt)
         footprint = QLabel(
             "HAL writes runs/<stamp>/INTENT.md, then the auditor's reply becomes AUDIT_FINDINGS.md "
             "plus findings.json. The auditor reads only the folders in Scope."
@@ -6795,9 +6807,61 @@ class CompanionApp(QMainWindow):
         self.save_config()
         self.append_log("sys", f"intent: {text.splitlines()[0][:80]}")
         self.on_step_clicked(1)
-        scope = ",".join(self._scope_list())
-        self.start_worker("audit", folders_override=scope or None)
+        # No folder ticked means the repo root is the single pointer: nothing outside it, ever.
+        scope = ",".join(self._scope_list()) or "."
+        self.start_worker("audit", folders_override=scope)
         self.refresh_intent_history()
+        run = self._audit_run
+        if run is not None:
+            self._intent_receipt(run, running=True)
+
+    def _intent_receipt(self, run: RunPaths, running: bool = False) -> None:
+        """One line under the composer: where the message went and what came back."""
+        label = getattr(self, "lbl_intent_receipt", None)
+        if label is None:
+            return
+        bits = [f"sent -> audit {run.stamp}"]
+        if running:
+            bits.append("running")
+        else:
+            if run.findings_json.is_file():
+                bits.append(f"{len(read_findings(run))} finding(s)")
+            else:
+                bits.append("no findings yet")
+            if run.plan_md.is_file():
+                bits.append("plan ready")
+        scope = str(self.cfg.get("intent_scope", "") or "").strip() or "repo root"
+        bits.append(f"scope: {scope}")
+        label.setText(" · ".join(bits))
+        label.setStyleSheet(
+            "color:#94a3b8; font-size:10px;" if not running else "color:#fbbf24; font-size:10px;"
+        )
+
+    def _fill_intent_detail(self, run: RunPaths) -> None:
+        """A run read back: the intent, its findings, its plan - one pane, no page hopping."""
+        box = getattr(self, "intent_detail", None)
+        if box is None:
+            return
+        lines = [f"RUN {run.stamp}", "", "INTENT", read_intent(run) or "(no intent recorded)", ""]
+        findings = read_findings(run)
+        lines.append(f"FINDINGS · {len(findings)}")
+        for row in findings[:12]:
+            severity = str(row.get("severity") or "?")
+            title = str(row.get("title") or row.get("summary") or "").strip()
+            where = str(row.get("location") or row.get("file") or "")
+            lines.append(f"  [{severity}] {title}  {where}".rstrip())
+        if len(findings) > 12:
+            lines.append(f"  ... {len(findings) - 12} more in {run.findings_md.name}")
+        lines.append("")
+        plan = ""
+        try:
+            plan = run.plan_md.read_text(encoding="utf-8").strip()
+        except OSError:
+            plan = ""
+        lines.append("PLAN" if plan else "PLAN · not drafted yet")
+        if plan:
+            lines.extend(plan.splitlines()[:16])
+        box.setPlainText(chr(10).join(lines))
 
     def refresh_intent_history(self) -> None:
         box = getattr(self, "intent_history", None)
@@ -6831,6 +6895,8 @@ class CompanionApp(QMainWindow):
         run = RunPaths(Path(path))
         self._audit_run = run
         self.ed_intent.setPlainText(read_intent(run))
+        self._fill_intent_detail(run)
+        self._intent_receipt(run)
         self.refresh_plan_page()
         self._sync_step_bar()
         self._show_banner(f"Loaded {run.stamp}: its findings and plan are on the next two pages.")
@@ -8078,6 +8144,9 @@ class CompanionApp(QMainWindow):
         self.refresh_intent_history()
         if mode == "audit":
             run = latest_run(self.ws.root)
+            if run is not None:
+                self._intent_receipt(run)
+                self._fill_intent_detail(run)
             if run is not None and run.findings_json.is_file() and not run.plan_md.is_file():
                 self.on_step_clicked(2)
         if mode == "grind":
