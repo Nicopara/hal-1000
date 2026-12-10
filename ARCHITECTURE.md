@@ -372,6 +372,11 @@ from 66 ms to 52 ms, then both return to calm when the last span closes.
   environment as fallback) with optional `Title`/`Priority`/`Tags` headers, quiet hours, 60 s dedupe,
   two retries, and no paths in the body. The engine fires once at run end with the final status, the round and the latest median;
   `format_message` can carry task, verdict, cost and duration, but nothing fills those yet.
+- **Desktop toast**: `hal.notify.DesktopNotifier` settles whether a Windows toast is due (its own
+  switch, the selected events, the ntfy quiet hours, the foreground rule and a 10 s dedupe) with no Qt.
+  The window's `desktop_toast` draws only the due ones, through its tray icon on the GUI thread. The
+  notes come from `run_end_note` (one per run end, `QUEUE DONE` when nothing is left to attempt),
+  `audit_note` (from `Engine.audit_result`, which is `None` when no audit ran) and `review_note`.
 - **Power**: `sleep|lock|hibernate|shutdown|none`, dry-run support, guards (no live child, no pending
   tasks, clean tree), and a cancellable countdown. `sleep_armed` never survives a restart by design.
 

@@ -26,6 +26,8 @@
                 ( • )  a red eye that gets brighter while a model thinks
 ```
 
+![HAL-1000 on Windows: the Intent stage, the workspace rail on the left and the read-only reviewer on the right](docs/screenshot.png)
+
 HAL is a desktop harness for **measured** performance work on a repository. It reads the repo, argues
 with it, edits it under supervision, and refuses to call anything fixed until a measured gate says so.
 Any toolchain qualifies: a **stack** (`stacks/<key>/stack.json`) names the gate, the prompt preset, the
@@ -241,6 +243,11 @@ so `HAL-1000.exe --console` attaches a console on demand, and an unhandled crash
 `logs/crash.log` instead of vanishing. `--workspace`, `--profile` and `--handoff` work the same as
 from the launcher.
 
+**Automated builds.** [GitHub Actions](.github/workflows/build.yml) runs the test suite and builds
+`HAL-1000.exe` on every push to `main`: the workflow run carries `HAL-1000-windows-x64.zip` as an
+artifact for 14 days. Push a `v*` tag and the same zip is attached to a GitHub Release, but only
+once the tests pass.
+
 ### Rust gate
 
 Set **Gate Mode** to *Rust Cargo Build + Bench Median Gate*, then fill **Rust Gate**: the `cargo`
@@ -360,7 +367,7 @@ hal/handoff.py    the item a brother window receives when it splits off
 hal/capture.py    frame store, provenance, retention, promotion
 hal/theme.py      palette tokens → QSS, rain layer decisions
 hal/sounds.py     synthesised blips, generated at startup (no audio assets)
-hal/notify.py     ntfy POST with quiet hours and dedupe
+hal/notify.py     ntfy POST with quiet hours and dedupe; Windows toast decisions
 hal/power.py      guarded power actions
 hal/ledger.py     JSONL ledger + markdown render
 hal/runlog.py     per-run logs and summaries with retention
@@ -370,7 +377,8 @@ hal/cli.py        headless entry point
 presets/                shipped .md specs per toolchain (exe bundles only presets/generic)
 stacks/                 stack.json per toolchain: gate, preset, audit globs, defaults
 tools/                  standalone gate and CRLF scripts
-docs/                   architecture, worked example
+.github/workflows/      tests, executable build and release on GitHub Actions
+docs/                   architecture, worked example, screenshot
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the data flow and the trust boundaries, and
@@ -484,7 +492,24 @@ workers (a chat turn, the three critics, a probe) on a 250 ms poll.
 The trend book is re-read only when its mtime moves. `hal/telemetry.py` holds the maths and is Qt-free, so
 the numbers are unit-tested without a window.
 
-## Notifications (ntfy)
+## Notifications
+
+### Windows toasts
+
+On the same desktop, HAL also raises a Windows notification. It needs no topic and no network: the
+window's tray icon shows it. One toast goes up when a run ends (CONVERGED / BLOCKED / STOPPED /
+ERROR), one when the queue is emptied, one when a blind audit finishes and one when a 3-step review
+finishes, failure included. An emptied queue is a single toast, `QUEUE DONE` carrying the outcome,
+never two. The text is the same minimal message ntfy gets - task counts and the latest median,
+never a file path.
+
+The switch is **Windows toasts** in Setup & Gate, on by default, with a **Test** button that shows
+one immediately. Three rules keep it quiet: the ntfy **Quiet** window applies to toasts as well,
+nothing pops up while a HAL window is the active window, and the same text is not repeated within
+10 s. Windows names the sender after the program running HAL, so a toast raised from source says
+`Python`; it does not carry HAL's own name or icon.
+
+### ntfy (phone or web)
 
 HAL POSTs to `https://ntfy.sh/<topic>` by default, and the server is configurable in Setup & Gate (or
 `NTFY_SERVER` in the environment), so a self-hosted ntfy with auth also works. The topic is whatever you

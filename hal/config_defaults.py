@@ -89,6 +89,8 @@ def default_config(shared_root: Path | str | None = None) -> dict:
         "ntfy_tags": "",
         "ntfy_quiet_hours": "23:00-08:00",
         "ntfy_retries": 2,
+        "desktop_notify": True,
+        "desktop_notify_events": ["run", "queue", "audit", "review"],
         "cargo_bin": "cargo",
         "cargo_bench_bin": "",
         "cargo_manifest": "Cargo.toml",

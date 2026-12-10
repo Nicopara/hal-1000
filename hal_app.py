@@ -239,7 +239,19 @@ from hal.sounds import SoundBank  # noqa: E402
 from hal.runlog import RunLog  # noqa: E402
 from hal.handoff import Handoff, handoff_message, handoff_task, read_handoff, write_handoff  # noqa: E402
 from hal.integrity import PinStore, gate_targets, pin_store_path  # noqa: E402
-from hal.notify import Notification, Notifier  # noqa: E402
+from hal.notify import (  # noqa: E402
+    DESKTOP_TIMEOUT_MS,
+    Notification,
+    Notifier,
+    audit_note,
+    desktop_notifier_from_cfg,
+    format_message,
+    review_note,
+    run_end_note,
+    selected_events,
+    split_message,
+    toast_kind,
+)
 from hal.theme import (  # noqa: E402
     DEFAULT_THEME,
     build_stylesheet,
@@ -3695,6 +3707,7 @@ class CompanionApp(QMainWindow):
 
     def _setup_tray(self) -> None:
         self.tray = None
+        self._desktop = None  # the toast decision layer, built on first use (see _desktop_notifier)
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         pix = QPixmap(16, 16)
@@ -3711,6 +3724,72 @@ class CompanionApp(QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+
+    # -- Windows toasts ------------------------------------------------------
+    def _hal_is_foreground(self) -> bool:
+        """Any HAL window on top: a toast would only repeat what the reader is already looking at."""
+        return QApplication.activeWindow() is not None
+
+    def _desktop_notifier(self):
+        """One notifier for the window's life, so the dedupe window survives; its settings follow the live cfg."""
+        if self._desktop is None:
+            self._desktop = desktop_notifier_from_cfg(self.cfg, self._hal_is_foreground)
+        notifier = self._desktop
+        notifier.enabled = bool(self.cfg.get("desktop_notify", True))
+        notifier.events = selected_events(self.cfg)
+        notifier.quiet_hours = str(self.cfg.get("ntfy_quiet_hours", "") or "")
+        return notifier
+
+    def desktop_toast(self, note: Notification | None, force: bool = False) -> bool:
+        """Show one Windows toast through the tray icon. GUI thread only: a tray icon has a thread.
+
+        Whether the toast is due was settled in hal.notify; this only draws the ones that are.
+        ``force`` is the Test button.
+        """
+        if note is None:
+            return False
+        tray = self.tray
+        if tray is None or not tray.supportsMessages() or not tray.isVisible():
+            return False
+        icon = {
+            "error": QSystemTrayIcon.Critical,
+            "warning": QSystemTrayIcon.Warning,
+        }.get(toast_kind(note.event), QSystemTrayIcon.Information)
+
+        def show(due: Notification) -> None:
+            title, body = split_message(due)
+            tray.showMessage(title or "HAL-1000", body, icon, DESKTOP_TIMEOUT_MS)
+            self.append_log("sys", f"Windows toast: {format_message(due)}")
+
+        return self._desktop_notifier().send(note, show, force=force)
+
+    def _toast_worker_end(self, mode: str, worker) -> None:
+        """One toast when a worker ends: what became of the queue, or of the audit."""
+        engine = getattr(worker, "engine", None)
+        if engine is None:
+            return
+        if mode == "audit":
+            self.desktop_toast(audit_note(getattr(engine, "audit_result", None)))
+            return
+        if mode == "grind":
+            raw = str(getattr(worker, "_last_status", "") or "")
+            status = str(getattr(engine, "final_status", "") or raw or "ERROR")
+            metrics = dict(getattr(engine, "metrics", None) or {})
+            tasks = list(getattr(worker, "tasks", None) or [])
+            self.desktop_toast(run_end_note(status, tasks, metrics, raw_status=raw))
+
+    def on_test_desktop(self) -> None:
+        """Show one Windows notification right now, whatever the Quiet window or the foreground says."""
+        if self.desktop_toast(Notification(event="TEST", detail="desktop notifications wired up"), force=True):
+            return
+        if not self.cfg.get("desktop_notify", True):
+            self.append_log("warn", "toast test: switch Windows toasts on first.")
+        else:
+            self.append_log("err", "toast test: this desktop has no system tray to toast from.")
+
+    def _on_desktop_notify_toggled(self, checked: bool) -> None:
+        self.cfg["desktop_notify"] = bool(checked)
+        self.save_config()
 
     def _stop_all_workers(self, timeout_ms: int = 5000) -> None:
         self._chat_stop = True
@@ -4085,6 +4164,8 @@ class CompanionApp(QMainWindow):
             "ntfy_tags": "",
             "ntfy_quiet_hours": "23:00-08:00",
             "ntfy_retries": 2,
+            "desktop_notify": True,
+            "desktop_notify_events": ["run", "queue", "audit", "review"],
             "cargo_bin": "cargo",
             "cargo_bench_bin": "",
             "cargo_manifest": "Cargo.toml",
@@ -4139,6 +4220,7 @@ class CompanionApp(QMainWindow):
             ),
             "ntfy_tags": self.ed_ntfy_tags.text().strip(),
             "ntfy_quiet_hours": self.ed_ntfy_quiet.text().strip(),
+            "desktop_notify": self.chk_desktop_notify.isChecked(),
             "seeds": self.ed_seeds.text().strip() or "1001,2002,3003",
             "repeats": self.spn_repeats.value(),
             "tour_seconds": self.spn_seconds.value(),
@@ -4778,6 +4860,22 @@ class CompanionApp(QMainWindow):
         notify_row.addWidget(self.ed_ntfy_quiet)
         notify_row.addWidget(btn_ntfy)
         s_layout.addLayout(notify_row)
+
+        desktop_row = QHBoxLayout()
+        self.chk_desktop_notify = QCheckBox("Windows toasts")
+        self.chk_desktop_notify.setToolTip(
+            "A Windows notification when a run, the whole queue, a blind audit or a 3-step review "
+            "ends. The Quiet window above applies, and nothing pops up while a HAL window is active."
+        )
+        self.chk_desktop_notify.setChecked(bool(self.cfg.get("desktop_notify", True)))
+        self.chk_desktop_notify.toggled.connect(self._on_desktop_notify_toggled)
+        btn_desktop = WhimsyButton("Test")
+        btn_desktop.setToolTip("Show one Windows notification right now.")
+        btn_desktop.clicked.connect(self.on_test_desktop)
+        desktop_row.addWidget(self.chk_desktop_notify)
+        desktop_row.addWidget(btn_desktop)
+        desktop_row.addStretch(1)
+        s_layout.addLayout(desktop_row)
 
         power_row = QHBoxLayout()
         self.cmb_power = QComboBox()
@@ -5900,6 +5998,7 @@ class CompanionApp(QMainWindow):
         self.btn_chat_three.setEnabled(True)
         self.btn_chat_send.setEnabled(True)
         self.lbl_chat_estimate.setText("")
+        self.desktop_toast(review_note(info))
         error = str(info.get("error") or "")
         if error:
             tail = error.strip().splitlines()[-1] if error.strip() else "unknown"
@@ -8207,6 +8306,7 @@ class CompanionApp(QMainWindow):
         self.save_queue()
 
     def on_worker_finished(self):
+        worker = self.worker
         mode = str(getattr(self.worker, "mode", "") or "")
         self._worker_tasks = None
         self.btn_audit.setEnabled(True)
@@ -8227,6 +8327,7 @@ class CompanionApp(QMainWindow):
                 self.on_step_clicked(2)
         if mode == "grind":
             self._delta_after_grind()
+        self._toast_worker_end(mode, worker)
 
     def _delta_after_grind(self) -> bool:
         """Commits move the tree; the next tranche must not plan from stale findings."""

@@ -99,6 +99,9 @@ class Engine:
         self.stop_requested = False
         self.active_proc: subprocess.Popen | None = None
         self.timings: dict[str, float] = {}
+        # What the last blind audit produced, or None when none ran: the desktop toast must not
+        # announce a refused or skipped audit as a result.
+        self.audit_result: dict | None = None
         # Live spans: role -> how many calls are running right now. The window polls this so a
         # single number answers "is anything actually working", which the queue alone cannot.
         self.live: dict[str, int] = {}
@@ -1178,6 +1181,7 @@ class Engine:
 
         if self.mode == "audit":
             self.cb.status("AUDITING")
+            self.audit_result = None
             files = self.collect_folder_files(repo)
             if not files:
                 self.cb.log("err", "No source files found in your allowed folders.")
@@ -1186,9 +1190,15 @@ class Engine:
             ok, report = self.run_blind_audit_on_files(repo, files, diff_scoped=False)
             if ok:
                 self.cb.log("ok", "Blind audit returned CLEAN! Zero defects found.")
+                self.audit_result = {"clean": True, "findings": 0}
                 self.cb.audit_tasks([])
             else:
                 parsed, meta = parse_findings_report(report, repo)
+                self.audit_result = {
+                    "clean": False,
+                    "findings": len(parsed),
+                    "dropped": int(meta.get("dropped", 0) or 0),
+                }
                 self.metrics["bugs_found"] = len(parsed)
                 self.emit_metrics()
                 self.cb.log(
