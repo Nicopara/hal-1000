@@ -75,8 +75,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
-            gh release upload "${{ github.ref_name }}" "HAL-1000-windows-x64.zip" --clobber
+          # No checkout in this job, so gh cannot infer the repository from a git directory.
+          repo="${{ github.repository }}"
+          tag="${{ github.ref_name }}"
+          if gh release view "$tag" -R "$repo" >/dev/null 2>&1; then
+            gh release upload "$tag" "HAL-1000-windows-x64.zip" -R "$repo" --clobber
           else
-            gh release create "${{ github.ref_name }}" "HAL-1000-windows-x64.zip" --generate-notes --title "${{ github.ref_name }}"
+            gh release create "$tag" "HAL-1000-windows-x64.zip" -R "$repo" --generate-notes --title "$tag"
           fi
