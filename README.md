@@ -592,3 +592,5 @@ The core (`hal/`) has no Qt import at all, which is what makes the CLI and the t
 
 MIT, see [LICENSE](LICENSE). The Windows build bundles third-party components that keep their own
 licences; they are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+<img width="1475" height="2592" alt="imagen" src="https://github.com/user-attachments/assets/4ec12434-8e5c-4ad4-a010-0390cac02c68" />
+
